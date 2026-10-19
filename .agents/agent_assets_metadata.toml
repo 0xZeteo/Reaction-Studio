@@ -1,0 +1,17 @@
+uploads = []
+generated = []
+
+[[outputs]]
+id = "GRJgiE9XHjnMfmwKc59Tx"
+uri = "file://.local/conversation-workspace/files/reaction-video-studio-prototype.html"
+type = "html"
+title = "Reaction Video Studio — 9:16 Prototype"
+description = "Updated portrait 9:16 reaction-video prototype with a vertical split-screen layout, local video upload, camera preview, segment selection, and WebM test recording. Camera access requires browser permission."
+logical_id = "829c680d-99cd-4cc5-911b-473d49ea4633"
+content_hash = "sha256:586f023aa08af1262d4c6482da22a9302de5772bb0dd2adae802a4d046299e62"
+size = 34129
+mtime_ms = 1792437429311
+storage_uri = "gcs://replit-rams-assets-kirk/rams/assets/conversation:0cee6e12-6ffa-4048-bd67-b6f15b9628c5/829c680d-99cd-4cc5-911b-473d49ea4633/6fac7451-59ec-490c-b2c0-27e2938d8fea"
+storage_version_token = "1792437430416074"
+content_type = "text/html"
+source_uri = "file://reaction-video-studio-prototype.html"

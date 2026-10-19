@@ -1,0 +1,28 @@
+kind = "web"
+previewPath = "/"
+title = "Reaction Studio"
+description = "A browser-based vertical reaction-video studio for recording a camera alongside a video, choosing picture-in-picture or split-screen, selecting an in/out segment, and downloading the result."
+version = "1.0.0"
+id = "artifacts/reaction-studio"
+router = "path"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 25143
+
+[services.development]
+run = "pnpm --filter @workspace/reaction-studio run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/reaction-studio", "run", "build" ]
+serve = "static"
+publicDir = "artifacts/reaction-studio/dist/public"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "25143"
+BASE_PATH = "/"
