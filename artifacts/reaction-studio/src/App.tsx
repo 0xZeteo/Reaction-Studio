@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import {
-  AlertCircle, Camera, CircleHelp, Clapperboard, Download, Film,
+  Camera, CircleHelp, Clapperboard, Download, Film,
   FileVideo, Info, Link2, LockKeyhole, Pause, Play, Plus, RotateCcw,
   Scissors, Settings2, Smartphone, Square, X,
 } from 'lucide-react';
@@ -25,12 +25,15 @@ function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraStreamRef = useRef<MediaStream | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
   const compositeStreamRef = useRef<MediaStream | null>(null);
   const capturedSourceStreamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const animationRef = useRef<number>(0);
+  const sourceDragRef = useRef<{ pointerId: number; startY: number; startOffset: number } | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
+  const sourceAudioNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
   const activeObjectUrlRef = useRef<string | null>(null);
   const downloadUrlRef = useRef<string | null>(null);
 
@@ -41,6 +44,7 @@ function App() {
   const [embedOriginalUrl, setEmbedOriginalUrl] = useState('');
   const [loadedSource, setLoadedSource] = useState(false);
   const [externalSource, setExternalSource] = useState(false);
+  const [sourceCanvasReadable, setSourceCanvasReadable] = useState(true);
   const [sourceError, setSourceError] = useState('');
   const [duration, setDuration] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
@@ -48,6 +52,9 @@ function App() {
   const [startTime, setStartTime] = useState(0);
   const [endTime, setEndTime] = useState(0);
   const [layout, setLayout] = useState<LayoutMode>('pip');
+  const [sourceZoom, setSourceZoom] = useState(1);
+  const [sourceOffsetY, setSourceOffsetY] = useState(0);
+  const [isDraggingSource, setIsDraggingSource] = useState(false);
   const [cameraDevices, setCameraDevices] = useState<MediaDeviceInfo[]>([]);
   const [cameraId, setCameraId] = useState('');
   const [cameraReady, setCameraReady] = useState(false);
@@ -124,14 +131,31 @@ function App() {
     };
   }, [endTime, externalSource, recording]);
 
-  const drawCover = (ctx: CanvasRenderingContext2D, video: HTMLVideoElement, x: number, y: number, w: number, h: number) => {
+  const drawCover = (ctx: CanvasRenderingContext2D, video: HTMLVideoElement, x: number, y: number, w: number, h: number, zoom = 1, offsetY = 0) => {
     const vw = video.videoWidth;
     const vh = video.videoHeight;
     if (!vw || !vh) return;
-    const scale = Math.max(w / vw, h / vh);
+    const scale = Math.max(w / vw, h / vh) * zoom;
     const sw = w / scale;
     const sh = h / scale;
-    ctx.drawImage(video, (vw - sw) / 2, (vh - sh) / 2, sw, sh, x, y, w, h);
+    const maxY = Math.max(0, vh - sh);
+    const sy = Math.min(maxY, Math.max(0, maxY / 2 + offsetY * maxY / 2));
+    ctx.drawImage(video, (vw - sw) / 2, sy, sw, sh, x, y, w, h);
+  };
+
+  const canReadVideoFrame = (video: HTMLVideoElement) => {
+    const probe = document.createElement('canvas');
+    probe.width = 1;
+    probe.height = 1;
+    const context = probe.getContext('2d');
+    if (!context || video.readyState < 2) return false;
+    try {
+      context.drawImage(video, 0, 0, 1, 1);
+      context.getImageData(0, 0, 1, 1);
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   const paint = useCallback(() => {
@@ -145,12 +169,12 @@ function App() {
     ctx.fillRect(0, 0, width, height);
     const source = sourceVideoRef.current;
     const camera = cameraVideoRef.current;
-    const hasSource = Boolean(source && source.readyState >= 2 && loadedSource);
+    const hasSource = Boolean(source && source.readyState >= 2 && loadedSource && (!externalSource || sourceCanvasReadable));
     const hasCamera = Boolean(camera && camera.readyState >= 2 && cameraReady);
 
     if (layout === 'stack') {
       const sourceH = Math.round(height * 0.62);
-      if (hasSource) drawCover(ctx, source!, 0, 0, width, sourceH);
+      if (hasSource) drawCover(ctx, source!, 0, 0, width, sourceH, sourceZoom, sourceOffsetY);
       else {
         ctx.fillStyle = '#2b3738'; ctx.fillRect(0, 0, width, sourceH);
         ctx.fillStyle = '#b9c2bc'; ctx.font = `500 ${Math.round(width * .04)}px Manrope`;
@@ -191,7 +215,7 @@ function App() {
       ctx.strokeStyle = 'rgba(255,255,255,.86)'; ctx.lineWidth = Math.max(2, width * .006);
       ctx.beginPath(); ctx.roundRect(insetX, insetY, insetW, insetH, radius); ctx.stroke();
     }
-  }, [cameraReady, layout, loadedSource]);
+  }, [cameraReady, externalSource, layout, loadedSource, sourceCanvasReadable, sourceOffsetY, sourceZoom]);
 
   useEffect(() => {
     let alive = true;
@@ -208,11 +232,11 @@ function App() {
     cameraStreamRef.current?.getTracks().forEach((track) => track.stop());
     compositeStreamRef.current?.getTracks().forEach((track) => track.stop());
     capturedSourceStreamRef.current?.getTracks().forEach((track) => track.stop());
-    micStream?.getTracks().forEach((track) => track.stop());
+    micStreamRef.current?.getTracks().forEach((track) => track.stop());
     if (activeObjectUrlRef.current) URL.revokeObjectURL(activeObjectUrlRef.current);
     if (downloadUrlRef.current) URL.revokeObjectURL(downloadUrlRef.current);
     audioContextRef.current?.close().catch(() => undefined);
-  }, [micStream]);
+  }, []);
 
   const setVideoSource = (url: string, name: string, isExternal: boolean) => {
     const video = sourceVideoRef.current;
@@ -223,14 +247,18 @@ function App() {
     setRecordingError('');
     setRecordingUrl('');
     setLoadedSource(false);
+    setSourceCanvasReadable(!isExternal);
     setDuration(0);
     setSourceName(name);
     setExternalSource(isExternal);
     video.pause();
     video.crossOrigin = isExternal ? 'anonymous' : '';
+    video.onloadeddata = () => {
+      setSourceCanvasReadable(!isExternal || canReadVideoFrame(video));
+      setLoadedSource(true);
+    };
     video.src = url;
     video.load();
-    video.onloadeddata = () => setLoadedSource(true);
   };
 
   const onFile = (event: ChangeEvent<HTMLInputElement>) => {
@@ -309,7 +337,7 @@ function App() {
     setEmbedOriginalUrl('');
     if (activeObjectUrlRef.current) URL.revokeObjectURL(activeObjectUrlRef.current);
     activeObjectUrlRef.current = null;
-    setLoadedSource(false); setSourceName(''); setDuration(0); setCurrentTime(0);
+    setLoadedSource(false); setSourceCanvasReadable(true); setSourceName(''); setDuration(0); setCurrentTime(0);
     setStartTime(0); setEndTime(0); setExternalSource(false); setSourceError('');
   };
 
@@ -347,12 +375,14 @@ function App() {
   const toggleMic = async () => {
     setCameraError('');
     if (micEnabled) {
-      micStream?.getTracks().forEach((track) => track.stop());
+      micStreamRef.current?.getTracks().forEach((track) => track.stop());
+      micStreamRef.current = null;
       setMicStream(null); setMicEnabled(false); return;
     }
     try {
       if (!navigator.mediaDevices?.getUserMedia) throw new Error('Microphone access is not available in this browser.');
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      micStreamRef.current = stream;
       setMicStream(stream); setMicEnabled(true);
     } catch (error) {
       const err = error as DOMException;
@@ -394,6 +424,33 @@ function App() {
   const setStartAtPlayhead = () => setStartTime(Math.min(currentTime, Math.max(0, endTime - 0.1)));
   const setEndAtPlayhead = () => setEndTime(Math.max(startTime + 0.1, currentTime));
 
+  const startSourceDrag = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (layout !== 'stack' || !loadedSource || externalSource || !canvasRef.current) return;
+    const bounds = event.currentTarget.getBoundingClientRect();
+    if (event.clientY - bounds.top > bounds.height * 0.62) return;
+    sourceDragRef.current = { pointerId: event.pointerId, startY: event.clientY, startOffset: sourceOffsetY };
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setIsDraggingSource(true);
+  };
+
+  const moveSourceDrag = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    const drag = sourceDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const sourceAreaHeight = Math.max(1, bounds.height * 0.62);
+    const delta = ((event.clientY - drag.startY) / sourceAreaHeight) * 2;
+    setSourceOffsetY(Math.max(-1, Math.min(1, drag.startOffset - delta)));
+  };
+
+  const stopSourceDrag = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (sourceDragRef.current?.pointerId !== event.pointerId) return;
+    sourceDragRef.current = null;
+    setIsDraggingSource(false);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
+
   const stopRecording = () => {
     const recorder = recorderRef.current;
     if (recorder && recorder.state !== 'inactive') recorder.stop();
@@ -404,7 +461,11 @@ function App() {
   const startRecording = async () => {
     setRecordingError('');
     setRecordingUrl('');
-    if (!loadedSource || externalSource || !cameraReady) return;
+    if (!loadedSource || embedUrl || !cameraReady) return;
+    if (externalSource && !sourceCanvasReadable) {
+      setRecordingError('This video host blocks browser recording. Use a CORS-enabled direct video URL or a local clip.');
+      return;
+    }
     if (!window.MediaRecorder || !canvasRef.current?.captureStream) {
       setRecordingError('Composite recording is not supported in this browser. Try a current version of Chrome, Edge, or Firefox.');
       return;
@@ -429,32 +490,53 @@ function App() {
       setRecordingError('This browser does not report a supported recording format. Try Chrome, Edge, or Firefox.');
       return;
     }
+    let recordingDestination: MediaStreamAudioDestinationNode | null = null;
+    let recordingSourceNode: AudioNode | null = null;
+    let recordingMicNode: MediaStreamAudioSourceNode | null = null;
+    const cleanRecordingAudio = () => {
+      if (recordingSourceNode && recordingDestination) {
+        try { recordingSourceNode.disconnect(recordingDestination); } catch { /* Already disconnected. */ }
+      }
+      recordingMicNode?.disconnect();
+      recordingDestination?.stream.getTracks().forEach((track) => track.stop());
+      recordingDestination = null;
+      recordingSourceNode = null;
+      recordingMicNode = null;
+    };
     try {
       const canvasStream = canvas.captureStream(30);
       const mixed = new MediaStream(canvasStream.getVideoTracks());
       compositeStreamRef.current = mixed;
       const AudioContextType = window.AudioContext;
       if (AudioContextType) {
-        const audioContext = new AudioContextType();
+        const audioContext = audioContextRef.current ?? new AudioContextType();
         audioContextRef.current = audioContext;
         const destination = audioContext.createMediaStreamDestination();
-        let hasAudio = false;
+        recordingDestination = destination;
         try {
-          const sourceStream = (video as HTMLVideoElement & { captureStream?: () => MediaStream; mozCaptureStream?: () => MediaStream }).captureStream?.()
-            ?? (video as HTMLVideoElement & { mozCaptureStream?: () => MediaStream }).mozCaptureStream?.();
-          if (sourceStream) capturedSourceStreamRef.current = sourceStream;
-          const sourceAudio = sourceStream?.getAudioTracks() ?? [];
-          if (sourceAudio.length) {
-            const sourceNode = audioContext.createMediaStreamSource(new MediaStream(sourceAudio));
-            sourceNode.connect(destination); hasAudio = true;
+          let sourceNode = sourceAudioNodeRef.current;
+          if (!sourceNode) {
+            sourceNode = audioContext.createMediaElementSource(video);
+            sourceAudioNodeRef.current = sourceNode;
+            sourceNode.connect(audioContext.destination);
           }
+          sourceNode.connect(destination);
+          recordingSourceNode = sourceNode;
         } catch { /* Audio capture can be unavailable even when the video is playable. */ }
         if (micEnabled && micStream?.getAudioTracks().length) {
-          const micNode = audioContext.createMediaStreamSource(micStream);
-          micNode.connect(destination); hasAudio = true;
+          recordingMicNode = audioContext.createMediaStreamSource(micStream);
+          recordingMicNode.connect(destination);
         }
-        if (hasAudio) destination.stream.getAudioTracks().forEach((track) => mixed.addTrack(track));
+        destination.stream.getAudioTracks().forEach((track) => mixed.addTrack(track));
         await audioContext.resume();
+      } else {
+        const videoWithCapture = video as HTMLVideoElement & { captureStream?: () => MediaStream; mozCaptureStream?: () => MediaStream };
+        const sourceStream = videoWithCapture.captureStream?.() ?? videoWithCapture.mozCaptureStream?.();
+        if (sourceStream) {
+          capturedSourceStreamRef.current = sourceStream;
+          sourceStream.getAudioTracks().forEach((track) => mixed.addTrack(track));
+        }
+        if (micEnabled && micStream) micStream.getAudioTracks().forEach((track) => mixed.addTrack(track));
       }
       const recorder = new MediaRecorder(mixed, { mimeType, videoBitsPerSecond: resolution === '2160' ? 16_000_000 : 8_000_000 });
       recorderRef.current = recorder;
@@ -462,8 +544,7 @@ function App() {
       recorder.ondataavailable = (event) => { if (event.data.size) chunksRef.current.push(event.data); };
       recorder.onstop = () => {
         const blob = new Blob(chunksRef.current, { type: recorder.mimeType || mimeType });
-        audioContextRef.current?.close().catch(() => undefined);
-        audioContextRef.current = null;
+        cleanRecordingAudio();
         compositeStreamRef.current?.getTracks().forEach((track) => track.stop());
         capturedSourceStreamRef.current?.getTracks().forEach((track) => track.stop());
         compositeStreamRef.current = null;
@@ -492,8 +573,7 @@ function App() {
       setRecording(false);
       setRecordingError(error instanceof Error ? `Could not start recording: ${error.message}` : 'Could not start recording. Check browser permissions and try again.');
       if (recorderRef.current && recorderRef.current.state !== 'inactive') recorderRef.current.stop();
-      audioContextRef.current?.close().catch(() => undefined);
-      audioContextRef.current = null;
+      cleanRecordingAudio();
       compositeStreamRef.current?.getTracks().forEach((track) => track.stop());
       capturedSourceStreamRef.current?.getTracks().forEach((track) => track.stop());
       compositeStreamRef.current = null;
@@ -525,7 +605,9 @@ function App() {
   const timelinePercent = duration ? (currentTime / duration) * 100 : 0;
   const startPercent = duration ? (startTime / duration) * 100 : 0;
   const endPercent = duration ? (endTime / duration) * 100 : 0;
-  const recordDisabled = !loadedSource || externalSource || !cameraReady || recording || !duration;
+  const externalVideoFallback = externalSource && loadedSource && !sourceCanvasReadable && !embedUrl;
+  const showCameraElement = Boolean(embedUrl || externalVideoFallback);
+  const recordDisabled = !loadedSource || Boolean(embedUrl) || !cameraReady || recording || !duration;
 
   return (
     <div className="studio-shell">
@@ -554,7 +636,32 @@ function App() {
               </div>
               <div className="preview-stage">
                 <div className="portrait-frame">
-                  <canvas ref={canvasRef} width={540} height={960} style={{ display: embedUrl ? 'none' : 'block' }} aria-label="Live portrait composite preview" data-testid="preview-canvas" />
+                  <video
+                    ref={sourceVideoRef}
+                    playsInline
+                    preload="metadata"
+                    muted={false}
+                    style={externalVideoFallback
+                      ? { display: 'block', position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover', zIndex: 1 }
+                      : { display: 'none' }}
+                    data-testid="video-source"
+                  />
+                  <canvas
+                    ref={canvasRef}
+                    width={540}
+                    height={960}
+                    style={{
+                      display: embedUrl || externalVideoFallback ? 'none' : 'block',
+                      cursor: layout === 'stack' && loadedSource && !externalSource ? (isDraggingSource ? 'grabbing' : 'grab') : 'default',
+                      touchAction: layout === 'stack' && loadedSource && !externalSource ? 'none' : 'auto',
+                    }}
+                    onPointerDown={startSourceDrag}
+                    onPointerMove={moveSourceDrag}
+                    onPointerUp={stopSourceDrag}
+                    onPointerCancel={stopSourceDrag}
+                    aria-label="Live portrait composite preview"
+                    data-testid="preview-canvas"
+                  />
                   {embedUrl && <iframe
                     src={embedUrl}
                     title={sourceName}
@@ -564,24 +671,24 @@ function App() {
                     style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', border: 0, zIndex: 1, background: '#182123' }}
                     data-testid="iframe-social-preview"
                   />}
-                  {embedUrl && <video
+                  <video
                     ref={cameraVideoRef}
                     autoPlay
                     playsInline
                     muted
-                    style={embedUrl && cameraReady
+                    style={showCameraElement && cameraReady
                       ? layout === 'pip'
                         ? { position: 'absolute', zIndex: 2, right: '4%', bottom: '4%', width: '36%', height: '25%', objectFit: 'cover', transform: 'scaleX(-1)', border: '2px solid rgba(255,255,255,.9)', borderRadius: 10, background: '#263332' }
                         : { position: 'absolute', zIndex: 2, left: 0, bottom: 0, width: '100%', height: '38%', objectFit: 'cover', transform: 'scaleX(-1)', borderTop: '2px solid rgba(255,255,255,.9)', background: '#263332' }
                       : { display: 'none' }}
-                    data-testid="video-camera-embed-preview"
-                  />}
+                    data-testid="video-camera"
+                  />
                   {!loadedSource && !embedUrl && <div className="preview-empty">
                     <div className="empty-mark"><Film size={20} /></div>
                     <strong>Your portrait frame</strong>
                     <span>Add a local clip to see the full reaction layout here.</span>
                   </div>}
-                  {embedUrl && <a href={embedOriginalUrl} target="_blank" rel="noreferrer" className="camera-chip" style={{ zIndex: 4, color: 'inherit', textDecoration: 'none' }} data-testid="link-open-social-source">{sourceName} · Open original ↗</a>}
+              {embedUrl && <a href={embedOriginalUrl} target="_blank" rel="noreferrer" className="camera-chip" style={{ zIndex: 4, color: 'inherit', textDecoration: 'none' }} data-testid="link-open-social-source">{sourceName} · Open original ↗</a>}
                   {!embedUrl && <div className="camera-chip"><Camera size={11} /> {cameraReady ? 'CAMERA LIVE' : 'CAMERA OFF'}</div>}
                 </div>
               </div>
@@ -596,6 +703,15 @@ function App() {
                 </div>
                 <div className="resolution">{resolution} × {resolution === '2160' ? '3840' : '1920'} px</div>
               </div>
+              {layout === 'stack' && loadedSource && !externalSource && <div className="framing-tools" data-testid="panel-video-framing">
+                <div className="framing-copy"><strong>Clip framing</strong><span>Drag the video in the preview to reposition it.</span></div>
+                <label className="zoom-control" htmlFor="clip-zoom">
+                  <span>Zoom</span>
+                  <input id="clip-zoom" type="range" min="1" max="2.5" step="0.05" value={sourceZoom} onChange={(event) => setSourceZoom(Number(event.target.value))} data-testid="input-clip-zoom" />
+                  <output>{sourceZoom.toFixed(1)}×</output>
+                </label>
+                <button type="button" className="framing-reset" onClick={() => { setSourceZoom(1); setSourceOffsetY(0); }} data-testid="button-reset-framing">Reset</button>
+              </div>}
             </div>
 
             <div className="panel transport">
@@ -654,12 +770,10 @@ function App() {
                   <input id="video-url" className="text-input" type="url" placeholder="YouTube, TikTok, Instagram, or MP4 URL" value={sourceUrl} onChange={(event) => setSourceUrl(event.target.value)} data-testid="input-video-url" />
                   <button type="button" className="control-button" onClick={addUrlSource} aria-label="Load video URL" data-testid="button-load-url"><Play size={13} /></button>
                 </div>
-                <div className="helper-note"><Info size={12} />YouTube, TikTok, and Instagram links open as previews when embeds are allowed. External players cannot be composited into a recording, so upload a local clip to select a segment and export.</div>
               </>}
 
               {(loadedSource || embedUrl) && <div className="source-loaded"><Film size={13} /><span title={sourceName}>{sourceName || 'Video source ready'}</span><button type="button" onClick={clearSource} aria-label="Remove video source" data-testid="button-clear-source"><X size={13} /></button></div>}
               {sourceError && <div className="error-box" role="alert">{sourceError}</div>}
-              {externalSource && (loadedSource || embedUrl) && <div className="helper-note"><AlertCircle size={12} />Preview only. Browser security prevents reliably compositing external video audio and frames. Select a local file to set exact in/out points and record.</div>}
 
               <div className="divider" />
               <div className="setting-line">
@@ -705,7 +819,6 @@ function App() {
                   {recording ? <><Square size={14} fill="currentColor" /> Stop recording</> : <><span className="record-dot" /> Record selected segment</>}
                 </button>
                 {!cameraReady && !externalSource && <p className="record-hint">Enable your camera to make a composite recording.</p>}
-                {externalSource && <p className="record-hint">External URL playback is preview-only. Local clip required to record.</p>}
                 {!window.MediaRecorder && <p className="record-hint">This browser does not support composite recording.</p>}
               </div>
               {recordingError && <div className="error-box" role="alert">{recordingError}</div>}
@@ -719,8 +832,6 @@ function App() {
         </div>
       </main>
 
-      <video ref={sourceVideoRef} playsInline preload="metadata" muted={false} style={{ display: 'none' }} data-testid="video-source" />
-      {!embedUrl && <video ref={cameraVideoRef} autoPlay playsInline muted style={{ display: 'none' }} data-testid="video-camera" />}
     </div>
   );
 }
