@@ -31,7 +31,17 @@ function App() {
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const animationRef = useRef<number>(0);
-  const sourceDragRef = useRef<{ pointerId: number; startY: number; startOffset: number } | null>(null);
+  const sourceDragRef = useRef<{
+    pointerId: number;
+    target: 'source' | 'camera' | 'split';
+    startX: number;
+    startY: number;
+    sourceOffsetX: number;
+    sourceOffsetY: number;
+    cameraOffsetX: number;
+    cameraOffsetY: number;
+    splitRatio: number;
+  } | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const sourceAudioNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
   const activeObjectUrlRef = useRef<string | null>(null);
@@ -53,7 +63,12 @@ function App() {
   const [endTime, setEndTime] = useState(0);
   const [layout, setLayout] = useState<LayoutMode>('pip');
   const [sourceZoom, setSourceZoom] = useState(1);
+  const [sourceOffsetX, setSourceOffsetX] = useState(0);
   const [sourceOffsetY, setSourceOffsetY] = useState(0);
+  const [cameraZoom, setCameraZoom] = useState(1);
+  const [cameraOffsetX, setCameraOffsetX] = useState(0);
+  const [cameraOffsetY, setCameraOffsetY] = useState(0);
+  const [stackSourceRatio, setStackSourceRatio] = useState(0.62);
   const [isDraggingSource, setIsDraggingSource] = useState(false);
   const [cameraDevices, setCameraDevices] = useState<MediaDeviceInfo[]>([]);
   const [cameraId, setCameraId] = useState('');
@@ -131,16 +146,18 @@ function App() {
     };
   }, [endTime, externalSource, recording]);
 
-  const drawCover = (ctx: CanvasRenderingContext2D, video: HTMLVideoElement, x: number, y: number, w: number, h: number, zoom = 1, offsetY = 0) => {
+  const drawCover = (ctx: CanvasRenderingContext2D, video: HTMLVideoElement, x: number, y: number, w: number, h: number, zoom = 1, offsetX = 0, offsetY = 0) => {
     const vw = video.videoWidth;
     const vh = video.videoHeight;
     if (!vw || !vh) return;
     const scale = Math.max(w / vw, h / vh) * zoom;
     const sw = w / scale;
     const sh = h / scale;
+    const maxX = Math.max(0, vw - sw);
     const maxY = Math.max(0, vh - sh);
+    const sx = Math.min(maxX, Math.max(0, maxX / 2 + offsetX * maxX / 2));
     const sy = Math.min(maxY, Math.max(0, maxY / 2 + offsetY * maxY / 2));
-    ctx.drawImage(video, (vw - sw) / 2, sy, sw, sh, x, y, w, h);
+    ctx.drawImage(video, sx, sy, sw, sh, x, y, w, h);
   };
 
   const canReadVideoFrame = (video: HTMLVideoElement) => {
@@ -173,21 +190,27 @@ function App() {
     const hasCamera = Boolean(camera && camera.readyState >= 2 && cameraReady);
 
     if (layout === 'stack') {
-      const sourceH = Math.round(height * 0.62);
-      if (hasSource) drawCover(ctx, source!, 0, 0, width, sourceH, sourceZoom, sourceOffsetY);
+      const sourceH = Math.round(height * stackSourceRatio);
+      if (hasSource) drawCover(ctx, source!, 0, 0, width, sourceH, sourceZoom, sourceOffsetX, sourceOffsetY);
       else {
         ctx.fillStyle = '#2b3738'; ctx.fillRect(0, 0, width, sourceH);
         ctx.fillStyle = '#b9c2bc'; ctx.font = `500 ${Math.round(width * .04)}px Manrope`;
         ctx.textAlign = 'center'; ctx.fillText('CLIP', width / 2, sourceH / 2);
       }
       ctx.fillStyle = '#253332'; ctx.fillRect(0, sourceH, width, height - sourceH);
-      if (hasCamera) drawCover(ctx, camera!, 0, sourceH, width, height - sourceH);
+      if (hasCamera) drawCover(ctx, camera!, 0, sourceH, width, height - sourceH, cameraZoom, cameraOffsetX, cameraOffsetY);
       else {
         ctx.fillStyle = '#344343'; ctx.fillRect(0, sourceH, width, height - sourceH);
         ctx.fillStyle = '#d3d8d0'; ctx.font = `500 ${Math.round(width * .038)}px Manrope`;
         ctx.textAlign = 'center'; ctx.fillText('YOUR CAMERA', width / 2, sourceH + (height - sourceH) / 2);
       }
-      ctx.fillStyle = '#fff'; ctx.fillRect(0, sourceH - Math.max(2, width * .004), width, Math.max(2, width * .004));
+      const dividerSize = Math.max(4, Math.round(width * .01));
+      ctx.fillStyle = 'rgba(255,255,255,.9)';
+      ctx.fillRect(0, sourceH - dividerSize / 2, width, dividerSize);
+      ctx.fillStyle = 'rgba(38,48,48,.72)';
+      ctx.beginPath();
+      ctx.roundRect(width * .44, sourceH - dividerSize * 1.5, width * .12, dividerSize * 3, dividerSize * 1.5);
+      ctx.fill();
     } else {
       if (hasSource) drawCover(ctx, source!, 0, 0, width, height);
       else {
@@ -215,7 +238,7 @@ function App() {
       ctx.strokeStyle = 'rgba(255,255,255,.86)'; ctx.lineWidth = Math.max(2, width * .006);
       ctx.beginPath(); ctx.roundRect(insetX, insetY, insetW, insetH, radius); ctx.stroke();
     }
-  }, [cameraReady, externalSource, layout, loadedSource, sourceCanvasReadable, sourceOffsetY, sourceZoom]);
+  }, [cameraOffsetX, cameraOffsetY, cameraReady, cameraZoom, externalSource, layout, loadedSource, sourceCanvasReadable, sourceOffsetX, sourceOffsetY, sourceZoom, stackSourceRatio]);
 
   useEffect(() => {
     let alive = true;
@@ -425,10 +448,24 @@ function App() {
   const setEndAtPlayhead = () => setEndTime(Math.max(startTime + 0.1, currentTime));
 
   const startSourceDrag = (event: ReactPointerEvent<HTMLCanvasElement>) => {
-    if (layout !== 'stack' || !loadedSource || externalSource || !canvasRef.current) return;
+    if (layout !== 'stack' || !loadedSource || (externalSource && !sourceCanvasReadable) || !canvasRef.current) return;
     const bounds = event.currentTarget.getBoundingClientRect();
-    if (event.clientY - bounds.top > bounds.height * 0.62) return;
-    sourceDragRef.current = { pointerId: event.pointerId, startY: event.clientY, startOffset: sourceOffsetY };
+    const yRatio = (event.clientY - bounds.top) / bounds.height;
+    const dividerHitArea = Math.max(0.025, 12 / bounds.height);
+    const target = Math.abs(yRatio - stackSourceRatio) <= dividerHitArea
+      ? 'split'
+      : yRatio < stackSourceRatio ? 'source' : 'camera';
+    sourceDragRef.current = {
+      pointerId: event.pointerId,
+      target,
+      startX: event.clientX,
+      startY: event.clientY,
+      sourceOffsetX,
+      sourceOffsetY,
+      cameraOffsetX,
+      cameraOffsetY,
+      splitRatio: stackSourceRatio,
+    };
     event.currentTarget.setPointerCapture(event.pointerId);
     setIsDraggingSource(true);
   };
@@ -437,9 +474,22 @@ function App() {
     const drag = sourceDragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     const bounds = event.currentTarget.getBoundingClientRect();
-    const sourceAreaHeight = Math.max(1, bounds.height * 0.62);
-    const delta = ((event.clientY - drag.startY) / sourceAreaHeight) * 2;
-    setSourceOffsetY(Math.max(-1, Math.min(1, drag.startOffset - delta)));
+    if (drag.target === 'split') {
+      const nextRatio = (event.clientY - bounds.top) / bounds.height;
+      setStackSourceRatio(Math.max(0.35, Math.min(0.75, nextRatio)));
+      return;
+    }
+    const areaRatio = drag.target === 'source' ? drag.splitRatio : 1 - drag.splitRatio;
+    const areaHeight = Math.max(1, bounds.height * areaRatio);
+    const deltaX = ((event.clientX - drag.startX) / bounds.width) * 2;
+    const deltaY = ((event.clientY - drag.startY) / areaHeight) * 2;
+    if (drag.target === 'source') {
+      setSourceOffsetX(Math.max(-1, Math.min(1, drag.sourceOffsetX - deltaX)));
+      setSourceOffsetY(Math.max(-1, Math.min(1, drag.sourceOffsetY - deltaY)));
+    } else {
+      setCameraOffsetX(Math.max(-1, Math.min(1, drag.cameraOffsetX - deltaX)));
+      setCameraOffsetY(Math.max(-1, Math.min(1, drag.cameraOffsetY - deltaY)));
+    }
   };
 
   const stopSourceDrag = (event: ReactPointerEvent<HTMLCanvasElement>) => {
@@ -565,10 +615,6 @@ function App() {
       await video.play();
       recorder.start(250);
       setRecording(true);
-      const remaining = (endTime - startTime) * 1000;
-      window.setTimeout(() => {
-        if (recorderRef.current === recorder && recorder.state !== 'inactive') stopRecording();
-      }, remaining);
     } catch (error) {
       setRecording(false);
       setRecordingError(error instanceof Error ? `Could not start recording: ${error.message}` : 'Could not start recording. Check browser permissions and try again.');
@@ -652,8 +698,8 @@ function App() {
                     height={960}
                     style={{
                       display: embedUrl || externalVideoFallback ? 'none' : 'block',
-                      cursor: layout === 'stack' && loadedSource && !externalSource ? (isDraggingSource ? 'grabbing' : 'grab') : 'default',
-                      touchAction: layout === 'stack' && loadedSource && !externalSource ? 'none' : 'auto',
+                      cursor: layout === 'stack' && loadedSource && (!externalSource || sourceCanvasReadable) ? (isDraggingSource ? 'grabbing' : 'grab') : 'default',
+                      touchAction: layout === 'stack' && loadedSource && (!externalSource || sourceCanvasReadable) ? 'none' : 'auto',
                     }}
                     onPointerDown={startSourceDrag}
                     onPointerMove={moveSourceDrag}
@@ -703,14 +749,28 @@ function App() {
                 </div>
                 <div className="resolution">{resolution} × {resolution === '2160' ? '3840' : '1920'} px</div>
               </div>
-              {layout === 'stack' && loadedSource && !externalSource && <div className="framing-tools" data-testid="panel-video-framing">
-                <div className="framing-copy"><strong>Clip framing</strong><span>Drag the video in the preview to reposition it.</span></div>
+              {layout === 'stack' && loadedSource && (!externalSource || sourceCanvasReadable) && <div className="framing-tools" data-testid="panel-video-framing">
+                <div className="framing-copy"><strong>Stacked framing</strong><span>Drag either panel to move it; drag the divider to resize.</span></div>
+                <label className="zoom-control split-control" htmlFor="stack-split">
+                  <span>Clip panel</span>
+                  <input id="stack-split" type="range" min="35" max="75" step="1" value={Math.round(stackSourceRatio * 100)} onChange={(event) => setStackSourceRatio(Number(event.target.value) / 100)} data-testid="input-stack-split" />
+                  <output>{Math.round(stackSourceRatio * 100)}%</output>
+                </label>
                 <label className="zoom-control" htmlFor="clip-zoom">
-                  <span>Zoom</span>
+                  <span>Clip zoom</span>
                   <input id="clip-zoom" type="range" min="1" max="2.5" step="0.05" value={sourceZoom} onChange={(event) => setSourceZoom(Number(event.target.value))} data-testid="input-clip-zoom" />
                   <output>{sourceZoom.toFixed(1)}×</output>
                 </label>
-                <button type="button" className="framing-reset" onClick={() => { setSourceZoom(1); setSourceOffsetY(0); }} data-testid="button-reset-framing">Reset</button>
+                <label className="zoom-control" htmlFor="camera-zoom">
+                  <span>Camera zoom</span>
+                  <input id="camera-zoom" type="range" min="1" max="2.5" step="0.05" value={cameraZoom} onChange={(event) => setCameraZoom(Number(event.target.value))} data-testid="input-camera-zoom" />
+                  <output>{cameraZoom.toFixed(1)}×</output>
+                </label>
+                <button type="button" className="framing-reset" onClick={() => {
+                  setStackSourceRatio(0.62);
+                  setSourceZoom(1); setSourceOffsetX(0); setSourceOffsetY(0);
+                  setCameraZoom(1); setCameraOffsetX(0); setCameraOffsetY(0);
+                }} data-testid="button-reset-framing">Reset</button>
               </div>}
             </div>
 
