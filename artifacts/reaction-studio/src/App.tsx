@@ -65,6 +65,8 @@ function App() {
   const [sourceZoom, setSourceZoom] = useState(1);
   const [sourceOffsetX, setSourceOffsetX] = useState(0);
   const [sourceOffsetY, setSourceOffsetY] = useState(0);
+  const [embedZoom, setEmbedZoom] = useState(1);
+  const [embedOffsetY, setEmbedOffsetY] = useState(0);
   const [cameraZoom, setCameraZoom] = useState(1);
   const [cameraOffsetX, setCameraOffsetX] = useState(0);
   const [cameraOffsetY, setCameraOffsetY] = useState(0);
@@ -114,8 +116,11 @@ function App() {
     const source = sourceVideoRef.current;
     if (!source) return;
     const onTime = () => {
+      if (recording && source.currentTime >= endTime) {
+        source.currentTime = endTime;
+        source.pause();
+      }
       setCurrentTime(source.currentTime || 0);
-      if (recording && source.currentTime >= endTime) stopRecording();
     };
     const onMeta = () => {
       const length = Number.isFinite(source.duration) ? source.duration : 0;
@@ -338,6 +343,8 @@ function App() {
       if (embed) {
         clearSource();
         setEmbedUrl(embed.url);
+        setEmbedZoom(1);
+        setEmbedOffsetY(0);
         setEmbedOriginalUrl(parsed.href);
         setSourceName(embed.name);
         setExternalSource(true);
@@ -358,6 +365,8 @@ function App() {
     sourceVideoRef.current?.load();
     setEmbedUrl('');
     setEmbedOriginalUrl('');
+    setEmbedZoom(1);
+    setEmbedOffsetY(0);
     if (activeObjectUrlRef.current) URL.revokeObjectURL(activeObjectUrlRef.current);
     activeObjectUrlRef.current = null;
     setLoadedSource(false); setSourceCanvasReadable(true); setSourceName(''); setDuration(0); setCurrentTime(0);
@@ -532,7 +541,7 @@ function App() {
     const width = resolution === '2160' ? 2160 : 1080;
     canvas.width = width;
     canvas.height = Math.round(width * 16 / 9);
-    if (video.currentTime < startTime || video.currentTime >= endTime) video.currentTime = startTime;
+    video.currentTime = startTime;
     paint();
 
     let mimeType = '';
@@ -710,27 +719,67 @@ function App() {
                     aria-label="Live portrait composite preview"
                     data-testid="preview-canvas"
                   />
-                  {embedUrl && <iframe
-                    src={embedUrl}
-                    title={sourceName}
-                    allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
-                    allowFullScreen
-                    referrerPolicy="strict-origin-when-cross-origin"
-                    style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', border: 0, zIndex: 1, background: '#182123' }}
-                    data-testid="iframe-social-preview"
-                  />}
-                  <video
-                    ref={cameraVideoRef}
-                    autoPlay
-                    playsInline
-                    muted
+                  {embedUrl && <div
+                    data-testid="panel-embed-window"
+                    style={{
+                      position: 'absolute',
+                      zIndex: 1,
+                      left: 0,
+                      top: 0,
+                      width: '100%',
+                      height: layout === 'stack' ? `${stackSourceRatio * 100}%` : '100%',
+                      overflow: 'hidden',
+                      background: '#182123',
+                    }}
+                  >
+                    <iframe
+                      src={embedUrl}
+                      title={sourceName}
+                      allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+                      allowFullScreen
+                      referrerPolicy="strict-origin-when-cross-origin"
+                      style={{
+                        position: 'absolute',
+                        top: '50%',
+                        left: '50%',
+                        width: '100%',
+                        height: layout === 'stack' ? `${100 / stackSourceRatio * 100}%` : '100%',
+                        border: 0,
+                        background: '#182123',
+                        transform: layout === 'stack'
+                          ? `translate(-50%, calc(-50% - ${((embedZoom / stackSourceRatio - 1) * 50 * embedOffsetY).toFixed(2)}%)) scale(${embedZoom})`
+                          : `translate(-50%, -50%) scale(${embedZoom})`,
+                        transformOrigin: 'center center',
+                      }}
+                      data-testid="iframe-social-preview"
+                    />
+                  </div>}
+                  <div
+                    data-testid="camera-preview-window"
                     style={showCameraElement && cameraReady
                       ? layout === 'pip'
-                        ? { position: 'absolute', zIndex: 2, right: '4%', bottom: '4%', width: '36%', height: '25%', objectFit: 'cover', transform: 'scaleX(-1)', border: '2px solid rgba(255,255,255,.9)', borderRadius: 10, background: '#263332' }
-                        : { position: 'absolute', zIndex: 2, left: 0, bottom: 0, width: '100%', height: '38%', objectFit: 'cover', transform: 'scaleX(-1)', borderTop: '2px solid rgba(255,255,255,.9)', background: '#263332' }
+                        ? { position: 'absolute', zIndex: 2, right: '4%', bottom: '4%', width: '36%', height: '25%', overflow: 'hidden', border: '2px solid rgba(255,255,255,.9)', borderRadius: 10, background: '#263332' }
+                        : { position: 'absolute', zIndex: 2, left: 0, bottom: 0, width: '100%', height: `${(1 - stackSourceRatio) * 100}%`, overflow: 'hidden', borderTop: '2px solid rgba(255,255,255,.9)', background: '#263332' }
                       : { display: 'none' }}
-                    data-testid="video-camera"
-                  />
+                  >
+                    <video
+                      ref={cameraVideoRef}
+                      autoPlay
+                      playsInline
+                      muted
+                      style={{
+                        width: '100%',
+                        height: '100%',
+                        objectFit: 'cover',
+                        transform: layout === 'stack'
+                          ? `scaleX(-1) scale(${cameraZoom}) translate(${cameraOffsetX * 20}%, ${cameraOffsetY * 20}%)`
+                          : 'scaleX(-1)',
+                        transformOrigin: 'center center',
+                        background: '#263332',
+                      }}
+                      data-testid="video-camera"
+                    />
+                  </div>
                   {!loadedSource && !embedUrl && <div className="preview-empty">
                     <div className="empty-mark"><Film size={20} /></div>
                     <strong>Your portrait frame</strong>
@@ -773,6 +822,44 @@ function App() {
                   setSourceZoom(1); setSourceOffsetX(0); setSourceOffsetY(0);
                   setCameraZoom(1); setCameraOffsetX(0); setCameraOffsetY(0);
                 }} data-testid="button-reset-framing">Reset</button>
+              </div>}
+              {layout === 'stack' && embedUrl && <div className="framing-tools" data-testid="panel-embed-framing">
+                <div className="framing-copy"><strong>Linked video framing</strong><span>Adjust the player crop; its overlays move with it.</span></div>
+                <label className="zoom-control split-control" htmlFor="embed-stack-split">
+                  <span>Clip panel</span>
+                  <input id="embed-stack-split" type="range" min="35" max="75" step="1" value={Math.round(stackSourceRatio * 100)} onChange={(event) => setStackSourceRatio(Number(event.target.value) / 100)} data-testid="input-embed-stack-split" />
+                  <output>{Math.round(stackSourceRatio * 100)}%</output>
+                </label>
+                <label className="zoom-control" htmlFor="embed-vertical-position">
+                  <span>Video position</span>
+                  <input id="embed-vertical-position" type="range" min="-100" max="100" step="1" value={Math.round(embedOffsetY * 100)} onChange={(event) => setEmbedOffsetY(Number(event.target.value) / 100)} data-testid="input-embed-vertical-position" />
+                  <output>{embedOffsetY === 0 ? 'Center' : `${embedOffsetY > 0 ? 'Up' : 'Down'} ${Math.abs(Math.round(embedOffsetY * 100))}%`}</output>
+                </label>
+                <label className="zoom-control" htmlFor="embed-zoom">
+                  <span>Video zoom</span>
+                  <input id="embed-zoom" type="range" min="1" max="2.5" step="0.05" value={embedZoom} onChange={(event) => setEmbedZoom(Number(event.target.value))} data-testid="input-embed-zoom" />
+                  <output>{embedZoom.toFixed(1)}×</output>
+                </label>
+                <label className="zoom-control" htmlFor="embed-camera-horizontal">
+                  <span>Camera horizontal</span>
+                  <input id="embed-camera-horizontal" type="range" min="-100" max="100" step="1" value={Math.round(cameraOffsetX * 100)} onChange={(event) => setCameraOffsetX(Number(event.target.value) / 100)} data-testid="input-embed-camera-horizontal" />
+                  <output>{Math.round(cameraOffsetX * 100)}%</output>
+                </label>
+                <label className="zoom-control" htmlFor="embed-camera-vertical">
+                  <span>Camera vertical</span>
+                  <input id="embed-camera-vertical" type="range" min="-100" max="100" step="1" value={Math.round(cameraOffsetY * 100)} onChange={(event) => setCameraOffsetY(Number(event.target.value) / 100)} data-testid="input-embed-camera-vertical" />
+                  <output>{Math.round(cameraOffsetY * 100)}%</output>
+                </label>
+                <label className="zoom-control" htmlFor="embed-camera-zoom">
+                  <span>Camera zoom</span>
+                  <input id="embed-camera-zoom" type="range" min="1" max="2.5" step="0.05" value={cameraZoom} onChange={(event) => setCameraZoom(Number(event.target.value))} data-testid="input-embed-camera-zoom" />
+                  <output>{cameraZoom.toFixed(1)}×</output>
+                </label>
+                <button type="button" className="framing-reset" onClick={() => {
+                  setStackSourceRatio(0.62);
+                  setEmbedZoom(1); setEmbedOffsetY(0);
+                  setCameraZoom(1); setCameraOffsetX(0); setCameraOffsetY(0);
+                }} data-testid="button-reset-embed-framing">Reset</button>
               </div>}
             </div>
 
@@ -864,7 +951,7 @@ function App() {
                   <div className="time-row"><input id="end-time" className="time-input" type="number" min="0" max={duration || undefined} step="0.1" value={toTimeInput(endTime)} onChange={(event) => timeChanged('end', event.target.value)} disabled={recording} data-testid="input-end-time" /><button type="button" className="set-button" onClick={setEndAtPlayhead} disabled={!loadedSource || recording} data-testid="button-set-end">Set here</button></div>
                 </div>
               </div>
-              <div className="helper-note"><CircleHelp size={12} />Recording begins at your start and stops automatically at your end.</div>
+              <div className="helper-note"><CircleHelp size={12} />The clip pauses at your end point. Recording continues until you stop it.</div>
 
               <div className="divider" />
               <div className="setting-line">
@@ -878,7 +965,7 @@ function App() {
 
               <div className="record-wrap">
                 <button type="button" className={`record-cta ${recording ? 'stop' : ''}`} disabled={!recording && recordDisabled} onClick={() => recording ? stopRecording() : void startRecording()} data-testid="button-record">
-                  {recording ? <><Square size={14} fill="currentColor" /> Stop recording</> : <><span className="record-dot" /> Record selected segment</>}
+                  {recording ? <><Square size={14} fill="currentColor" /> Stop recording</> : <><span className="record-dot" /> Start recording</>}
                 </button>
                 {!cameraReady && !externalSource && <p className="record-hint">Enable your camera to make a composite recording.</p>}
                 {!window.MediaRecorder && <p className="record-hint">This browser does not support composite recording.</p>}
