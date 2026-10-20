@@ -107,8 +107,9 @@ function App() {
   useEffect(() => {
     const cameraVideo = cameraVideoRef.current;
     const stream = cameraStreamRef.current;
-    if (cameraVideo && stream && cameraVideo.srcObject !== stream) {
-      cameraVideo.srcObject = stream;
+    if (cameraVideo && stream) {
+      if (cameraVideo.srcObject !== stream) cameraVideo.srcObject = stream;
+      if (cameraVideo.paused) void cameraVideo.play().catch(() => undefined);
     }
   }, [cameraReady, embedUrl]);
 
@@ -241,12 +242,17 @@ function App() {
 
   useEffect(() => {
     let alive = true;
-    const loop = () => {
+    let lastPaintAt = 0;
+    const loop = (timestamp: number) => {
       if (!alive) return;
-      paint();
+      if (timestamp - lastPaintAt >= 1000 / 30) {
+        paint();
+        lastPaintAt = timestamp;
+      }
       animationRef.current = requestAnimationFrame(loop);
     };
-    loop();
+    paint();
+    animationRef.current = requestAnimationFrame(loop);
     return () => { alive = false; cancelAnimationFrame(animationRef.current); };
   }, [paint]);
 
@@ -367,21 +373,40 @@ function App() {
     setStartTime(0); setEndTime(0); setExternalSource(false); setSourceError('');
   };
 
+  const attachCameraStream = (stream: MediaStream) => {
+    cameraStreamRef.current = stream;
+    stream.getVideoTracks().forEach((track) => {
+      track.addEventListener('ended', () => {
+        if (cameraStreamRef.current !== stream) return;
+        cameraStreamRef.current = null;
+        setCameraReady(false);
+        setCameraError('The camera disconnected. Enable it again to reconnect.');
+      }, { once: true });
+    });
+    const cameraVideo = cameraVideoRef.current;
+    if (cameraVideo) {
+      cameraVideo.srcObject = stream;
+      void cameraVideo.play().catch(() => undefined);
+    }
+    setCameraReady(true);
+  };
+
   const toggleCamera = async () => {
     setCameraError('');
     try {
       if (!navigator.mediaDevices?.getUserMedia) throw new Error('Camera access is not available in this browser. Use a secure (HTTPS) page.');
-      cameraStreamRef.current?.getTracks().forEach((track) => track.stop());
+      const previousStream = cameraStreamRef.current;
       const stream = await navigator.mediaDevices.getUserMedia({
         video: cameraId ? { deviceId: { exact: cameraId }, width: { ideal: 1280 }, height: { ideal: 720 } } : { width: { ideal: 1280 }, height: { ideal: 720 } },
         audio: false,
       });
-      cameraStreamRef.current = stream;
-      if (cameraVideoRef.current) cameraVideoRef.current.srcObject = stream;
-      setCameraReady(true);
+      attachCameraStream(stream);
+      if (previousStream && previousStream !== stream) previousStream.getTracks().forEach((track) => track.stop());
       await getDevices();
     } catch (error) {
-      setCameraReady(false);
+      if (!cameraStreamRef.current?.getVideoTracks().some((track) => track.readyState === 'live')) {
+        setCameraReady(false);
+      }
       const err = error as DOMException;
       setCameraError(err.name === 'NotAllowedError'
         ? 'Camera permission was blocked. Allow camera access in your browser settings, then try again.'
@@ -392,8 +417,9 @@ function App() {
   };
 
   const stopCamera = () => {
-    cameraStreamRef.current?.getTracks().forEach((track) => track.stop());
+    const stream = cameraStreamRef.current;
     cameraStreamRef.current = null;
+    stream?.getTracks().forEach((track) => track.stop());
     if (cameraVideoRef.current) cameraVideoRef.current.srcObject = null;
     setCameraReady(false);
   };
@@ -533,10 +559,7 @@ function App() {
     const canvas = canvasRef.current;
     if (!video) return;
     const width = resolution === '2160' ? 2160 : 1080;
-    canvas.width = width;
-    canvas.height = Math.round(width * 16 / 9);
     video.currentTime = startTime;
-    paint();
 
     let mimeType = '';
     const candidates = ['video/mp4;codecs=h264,aac', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
@@ -545,6 +568,9 @@ function App() {
       setRecordingError('This browser does not report a supported recording format. Try Chrome, Edge, or Firefox.');
       return;
     }
+    canvas.width = width;
+    canvas.height = Math.round(width * 16 / 9);
+    paint();
     let recordingDestination: MediaStreamAudioDestinationNode | null = null;
     let recordingSourceNode: AudioNode | null = null;
     let recordingMicNode: MediaStreamAudioSourceNode | null = null;
@@ -604,6 +630,9 @@ function App() {
         capturedSourceStreamRef.current?.getTracks().forEach((track) => track.stop());
         compositeStreamRef.current = null;
         capturedSourceStreamRef.current = null;
+        canvas.width = 540;
+        canvas.height = 960;
+        paint();
         if (!blob.size) {
           setRecordingError('The browser did not produce a recording. Try a shorter recording or a different browser.');
           return;
@@ -629,27 +658,31 @@ function App() {
       capturedSourceStreamRef.current?.getTracks().forEach((track) => track.stop());
       compositeStreamRef.current = null;
       capturedSourceStreamRef.current = null;
+      canvas.width = 540;
+      canvas.height = 960;
+      paint();
     }
   };
 
   const changeCamera = async (event: ChangeEvent<HTMLSelectElement>) => {
     const nextId = event.target.value;
-    setCameraId(nextId);
-    if (cameraReady) {
-      cameraStreamRef.current?.getTracks().forEach((track) => track.stop());
-      setCameraReady(false);
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: { deviceId: { exact: nextId }, width: { ideal: 1280 }, height: { ideal: 720 } },
-          audio: false,
-        });
-        cameraStreamRef.current = stream;
-        if (cameraVideoRef.current) cameraVideoRef.current.srcObject = stream;
-        setCameraReady(true);
-        setCameraError('');
-      } catch {
-        setCameraError('That camera could not be selected. Try another device or allow camera access in browser settings.');
-      }
+    if (!cameraReady) {
+      setCameraId(nextId);
+      return;
+    }
+    const previousStream = cameraStreamRef.current;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { deviceId: { exact: nextId }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      });
+      attachCameraStream(stream);
+      setCameraId(nextId);
+      setCameraError('');
+      if (previousStream && previousStream !== stream) previousStream.getTracks().forEach((track) => track.stop());
+    } catch {
+      setCameraReady(Boolean(previousStream?.getVideoTracks().some((track) => track.readyState === 'live')));
+      setCameraError('That camera could not be selected. The current camera will stay on. Try another device or allow camera access in browser settings.');
     }
   };
 
