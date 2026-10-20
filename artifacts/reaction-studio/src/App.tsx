@@ -411,6 +411,8 @@ function App() {
       const err = error as DOMException;
       setCameraError(err.name === 'NotAllowedError'
         ? 'Microphone permission was blocked. Allow microphone access in browser settings.'
+        : error instanceof Error && error.message.includes('not available in this browser')
+          ? error.message
         : 'Microphone could not be started. You can still record the clip audio.');
     }
   };

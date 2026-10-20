@@ -1,0 +1,1 @@
+- [Media-device verification](media-device-verification.md) — fake Chromium devices exercise getUserMedia lifecycle, but do not count as physical-camera confirmation.
