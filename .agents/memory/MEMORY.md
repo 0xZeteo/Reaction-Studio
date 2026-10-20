@@ -1,1 +1,2 @@
 - [Media-device verification](media-device-verification.md) — fake Chromium devices exercise getUserMedia lifecycle, but do not count as physical-camera confirmation.
+- [Recording marker semantics](recording-marker-semantics.md) — the start marker sets initial playback; the end marker never pauses playback or ends recording.

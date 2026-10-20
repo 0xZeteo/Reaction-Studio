@@ -115,13 +115,7 @@ function App() {
   useEffect(() => {
     const source = sourceVideoRef.current;
     if (!source) return;
-    const onTime = () => {
-      if (recording && source.currentTime >= endTime) {
-        source.currentTime = endTime;
-        source.pause();
-      }
-      setCurrentTime(source.currentTime || 0);
-    };
+    const onTime = () => setCurrentTime(source.currentTime || 0);
     const onMeta = () => {
       const length = Number.isFinite(source.duration) ? source.duration : 0;
       setDuration(length);
@@ -149,7 +143,7 @@ function App() {
       source.removeEventListener('pause', onPause);
       source.removeEventListener('error', onError);
     };
-  }, [endTime, externalSource, recording]);
+  }, [externalSource]);
 
   const drawCover = (ctx: CanvasRenderingContext2D, video: HTMLVideoElement, x: number, y: number, w: number, h: number, zoom = 1, offsetX = 0, offsetY = 0) => {
     const vw = video.videoWidth;
@@ -438,7 +432,7 @@ function App() {
     const video = sourceVideoRef.current;
     if (!video || !loadedSource) return;
     if (video.paused) {
-      if (currentTime >= endTime && endTime > startTime) seek(startTime);
+      if (video.ended || (duration > 0 && video.currentTime >= duration)) seek(startTime);
       try { await video.play(); } catch { setSourceError('Playback was blocked. Tap play again to start the clip.'); }
     } else video.pause();
   };
@@ -611,7 +605,7 @@ function App() {
         compositeStreamRef.current = null;
         capturedSourceStreamRef.current = null;
         if (!blob.size) {
-          setRecordingError('The browser did not produce a recording. Try a shorter segment or a different browser.');
+          setRecordingError('The browser did not produce a recording. Try a shorter recording or a different browser.');
           return;
         }
         if (downloadUrlRef.current) URL.revokeObjectURL(downloadUrlRef.current);
@@ -887,7 +881,7 @@ function App() {
                   <button type="button" className="control-button play-button" aria-label={playing ? 'Pause clip' : 'Play clip'} onClick={() => void togglePlayback()} disabled={!loadedSource} data-testid="button-play-toggle">
                     {playing ? <Pause size={15} fill="currentColor" /> : <Play size={15} fill="currentColor" />}
                   </button>
-                  <span className="range-label">SELECTED {fmt(Math.max(0, endTime - startTime))}</span>
+                  <span className="range-label">MARKED {fmt(Math.max(0, endTime - startTime))}</span>
                 </div>
                 <div className={`recording-status ${recording ? 'on' : ''}`}><span className="record-dot" />{recording ? 'RECORDING' : loadedSource ? 'READY WHEN YOU ARE' : 'ADD A CLIP TO BEGIN'}</div>
               </div>
@@ -951,7 +945,7 @@ function App() {
                   <div className="time-row"><input id="end-time" className="time-input" type="number" min="0" max={duration || undefined} step="0.1" value={toTimeInput(endTime)} onChange={(event) => timeChanged('end', event.target.value)} disabled={recording} data-testid="input-end-time" /><button type="button" className="set-button" onClick={setEndAtPlayhead} disabled={!loadedSource || recording} data-testid="button-set-end">Set here</button></div>
                 </div>
               </div>
-              <div className="helper-note"><CircleHelp size={12} />The clip pauses at your end point. Recording continues until you stop it.</div>
+              <div className="helper-note"><CircleHelp size={12} />Start sets where the clip begins. The end marker does not stop playback or recording. Press Stop recording when you’re done.</div>
 
               <div className="divider" />
               <div className="setting-line">
