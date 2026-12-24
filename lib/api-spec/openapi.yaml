@@ -10,6 +10,8 @@ servers:
 tags:
   - name: health
     description: Health operations
+  - name: social
+    description: Social media share-link resolution
 paths:
   /healthz:
     get:
@@ -24,6 +26,49 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
+  /social/share/resolve:
+    post:
+      operationId: resolveSocialShare
+      tags: [social]
+      summary: Resolve a social media share link
+      description: Resolves supported Instagram, TikTok, and YouTube share URLs
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SocialShareRequest"
+      responses:
+        "200":
+          description: Share link resolved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SocialShareResolution"
+        "400":
+          description: Invalid or unsupported share URL
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: Provider did not resolve the link to a public post
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Provider could not resolve the link
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "504":
+          description: Provider did not respond in time
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 components:
   schemas:
     HealthStatus:
@@ -33,4 +78,33 @@ components:
           type: string
       required:
         - status
-
+    SocialShareRequest:
+      type: object
+      properties:
+        url:
+          type: string
+          format: uri
+      required:
+        - url
+    SocialShareResolution:
+      type: object
+      properties:
+        platform:
+          type: string
+          enum: [instagram, tiktok, youtube, x]
+        canonicalUrl:
+          type: string
+          format: uri
+        embedUrl:
+          type: string
+      required:
+        - platform
+        - canonicalUrl
+        - embedUrl
+    ErrorResponse:
+      type: object
+      properties:
+        message:
+          type: string
+      required:
+        - message

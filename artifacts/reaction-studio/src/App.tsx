@@ -4,9 +4,18 @@ import {
   FileVideo, Info, Link2, LockKeyhole, Pause, Play, Plus, RotateCcw,
   Scissors, Settings2, Smartphone, Square, X,
 } from 'lucide-react';
+import { resolveSocialShare } from '@workspace/api-client-react';
 
 type SourceKind = 'file' | 'url';
 type LayoutMode = 'pip' | 'stack';
+type SourceClip = {
+  id: string;
+  name: string;
+  url: string;
+  duration: number;
+  startTime: number;
+  endTime: number;
+};
 
 const fmt = (seconds: number) => {
   if (!Number.isFinite(seconds)) return '00:00.0';
@@ -21,6 +30,8 @@ const toTimeInput = (seconds: number) => Math.max(0, seconds).toFixed(1);
 
 function App() {
   const sourceVideoRef = useRef<HTMLVideoElement>(null);
+  const preloadVideoRef = useRef<HTMLVideoElement>(null);
+  const preloadedUrlRef = useRef('');
   const cameraVideoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -44,8 +55,16 @@ function App() {
   } | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const sourceAudioNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const sourceGainNodeRef = useRef<GainNode | null>(null);
+  const sourceAnalyserRef = useRef<AnalyserNode | null>(null);
+  const recordingDestinationRef = useRef<MediaStreamAudioDestinationNode | null>(null);
+  const recordingSourceNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const micAnalyserRef = useRef<AnalyserNode | null>(null);
+  const micMeterNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const meterAnimationRef = useRef<number>(0);
   const activeObjectUrlRef = useRef<string | null>(null);
   const downloadUrlRef = useRef<string | null>(null);
+  const objectUrlsRef = useRef<string[]>([]);
 
   const [sourceKind, setSourceKind] = useState<SourceKind>('file');
   const [sourceName, setSourceName] = useState('');
@@ -56,6 +75,7 @@ function App() {
   const [externalSource, setExternalSource] = useState(false);
   const [sourceCanvasReadable, setSourceCanvasReadable] = useState(true);
   const [sourceError, setSourceError] = useState('');
+  const [resolvingSource, setResolvingSource] = useState(false);
   const [duration, setDuration] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
   const [playing, setPlaying] = useState(false);
@@ -70,13 +90,20 @@ function App() {
   const [cameraZoom, setCameraZoom] = useState(1);
   const [cameraOffsetX, setCameraOffsetX] = useState(0);
   const [cameraOffsetY, setCameraOffsetY] = useState(0);
-  const [stackSourceRatio, setStackSourceRatio] = useState(0.62);
+  const [stackSourceRatio, setStackSourceRatio] = useState(0.5);
   const [isDraggingSource, setIsDraggingSource] = useState(false);
   const [cameraDevices, setCameraDevices] = useState<MediaDeviceInfo[]>([]);
   const [cameraId, setCameraId] = useState('');
+  const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
+  const [micId, setMicId] = useState('');
   const [cameraReady, setCameraReady] = useState(false);
   const [cameraError, setCameraError] = useState('');
+  const [sourceAudioEnabled, setSourceAudioEnabled] = useState(false);
   const [micEnabled, setMicEnabled] = useState(false);
+  const [sourceAudioLevel, setSourceAudioLevel] = useState(0);
+  const [micAudioLevel, setMicAudioLevel] = useState(0);
+  const [sourceClips, setSourceClips] = useState<SourceClip[]>([]);
+  const [activeClipId, setActiveClipId] = useState('');
   const [micStream, setMicStream] = useState<MediaStream | null>(null);
   const [recording, setRecording] = useState(false);
   const [resolution, setResolution] = useState<'1080' | '2160'>('2160');
@@ -85,17 +112,130 @@ function App() {
   const [recordingName, setRecordingName] = useState('');
   const [recordingFormat, setRecordingFormat] = useState('');
 
+  const ensureSourceAudio = useCallback(async (enabledOverride?: boolean) => {
+    const video = sourceVideoRef.current;
+    if (!video) return null;
+    const AudioContextType = window.AudioContext;
+    if (!AudioContextType) return null;
+    const context = audioContextRef.current ?? new AudioContextType();
+    audioContextRef.current = context;
+    await context.resume();
+
+    let sourceNode = sourceAudioNodeRef.current;
+    if (!sourceNode) {
+      try {
+        sourceNode = context.createMediaElementSource(video);
+        sourceAudioNodeRef.current = sourceNode;
+      } catch {
+        return null;
+      }
+    }
+
+    let gainNode = sourceGainNodeRef.current;
+    if (!gainNode) {
+      gainNode = context.createGain();
+      sourceGainNodeRef.current = gainNode;
+      sourceNode.connect(gainNode);
+      gainNode.connect(context.destination);
+
+      const analyser = context.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.82;
+      sourceAnalyserRef.current = analyser;
+      gainNode.connect(analyser);
+    }
+    gainNode.gain.setTargetAtTime(
+      (enabledOverride ?? sourceAudioEnabled) ? 1 : 0,
+      context.currentTime,
+      0.01,
+    );
+    return context;
+  }, [sourceAudioEnabled]);
+
+  const toggleSourceAudio = useCallback(async (enabled: boolean) => {
+    setSourceAudioEnabled(enabled);
+
+    if (!recording) return;
+    if (!enabled) {
+      const gainNode = sourceGainNodeRef.current;
+      const context = audioContextRef.current;
+      if (gainNode && context) {
+        gainNode.gain.setTargetAtTime(0, context.currentTime, 0.01);
+      }
+      const sourceNode = recordingSourceNodeRef.current;
+      const destination = recordingDestinationRef.current;
+      if (sourceNode && destination) {
+        try { sourceNode.disconnect(destination); } catch { /* Already disconnected. */ }
+      }
+      return;
+    }
+
+    await ensureSourceAudio(enabled);
+    const sourceNode = sourceAudioNodeRef.current;
+    const destination = recordingDestinationRef.current;
+    if (!sourceNode || !destination) return;
+    try {
+      sourceNode.connect(destination);
+      recordingSourceNodeRef.current = sourceNode as MediaElementAudioSourceNode;
+    } catch {
+      // The source is already connected to this recording destination.
+    }
+  }, [ensureSourceAudio, recording]);
+
+  useEffect(() => {
+    if (sourceAudioEnabled) {
+      void ensureSourceAudio();
+    } else {
+      const gainNode = sourceGainNodeRef.current;
+      const context = audioContextRef.current;
+      if (gainNode && context) gainNode.gain.setTargetAtTime(0, context.currentTime, 0.01);
+    }
+  }, [ensureSourceAudio, sourceAudioEnabled]);
+
+  useEffect(() => {
+    const getLevel = (analyser: AnalyserNode | null) => {
+      if (!analyser) return 0;
+      const values = new Uint8Array(analyser.fftSize);
+      analyser.getByteTimeDomainData(values);
+      let sum = 0;
+      let peak = 0;
+      for (const value of values) {
+        const normalized = (value - 128) / 128;
+        peak = Math.max(peak, Math.abs(normalized));
+        sum += normalized * normalized;
+      }
+      const rms = Math.sqrt(sum / values.length);
+      return Math.min(1, Math.max(rms * 4.5, peak * 0.7));
+    };
+
+    let lastMeterUpdate = 0;
+    const updateMeters = () => {
+      const now = performance.now();
+      if (now - lastMeterUpdate >= 33) {
+        setSourceAudioLevel(sourceAudioEnabled ? getLevel(sourceAnalyserRef.current) : 0);
+        setMicAudioLevel(micEnabled ? getLevel(micAnalyserRef.current) : 0);
+        lastMeterUpdate = now;
+      }
+      meterAnimationRef.current = requestAnimationFrame(updateMeters);
+    };
+    updateMeters();
+    return () => cancelAnimationFrame(meterAnimationRef.current);
+  }, [micEnabled, sourceAudioEnabled]);
+
   const getDevices = useCallback(async () => {
     if (!navigator.mediaDevices?.enumerateDevices) return;
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
       const cameras = devices.filter((device) => device.kind === 'videoinput');
+      const microphones = devices.filter((device) => device.kind === 'audioinput');
       setCameraDevices(cameras);
+      setMicDevices(microphones);
       if (!cameraId && cameras.length) setCameraId(cameras[0].deviceId);
+      if (!micId && microphones.length) setMicId(microphones[0].deviceId);
     } catch {
       setCameraError('Camera devices could not be listed. Check browser permissions and try again.');
     }
-  }, [cameraId]);
+  }, [cameraId, micId]);
 
   useEffect(() => {
     void getDevices();
@@ -116,12 +256,61 @@ function App() {
   useEffect(() => {
     const source = sourceVideoRef.current;
     if (!source) return;
-    const onTime = () => setCurrentTime(source.currentTime || 0);
+    const onTime = () => {
+      const nextTime = source.currentTime || 0;
+      setCurrentTime(nextTime);
+      const activeIndex = sourceClips.findIndex((clip) => clip.id === activeClipId);
+      const activeClip = sourceClips[activeIndex];
+      const nextClip = sourceClips[activeIndex + 1];
+
+      if (activeClip && nextClip && activeClip.endTime > 0 &&
+        activeClip.endTime - nextTime <= 5 &&
+        preloadedUrlRef.current !== nextClip.url) {
+        preloadedUrlRef.current = nextClip.url;
+        const preload = preloadVideoRef.current;
+        if (preload) {
+          preload.src = nextClip.url;
+          preload.load();
+        }
+      }
+
+      if (activeClip && activeClip.endTime > 0 && nextTime >= activeClip.endTime) {
+        if (nextClip) {
+          setActiveClipId(nextClip.id);
+          setSourceName(nextClip.name);
+          setDuration(nextClip.duration);
+          setStartTime(nextClip.startTime);
+          setEndTime(nextClip.endTime);
+          setCurrentTime(nextClip.startTime);
+          source.src = nextClip.url;
+          source.preload = 'auto';
+          source.load();
+          source.oncanplay = () => {
+            source.currentTime = nextClip.startTime;
+            void source.play().catch(() => undefined);
+            source.oncanplay = null;
+          };
+        } else if (recording) {
+          const recorder = recorderRef.current;
+          if (recorder && recorder.state !== 'inactive') recorder.stop();
+          source.pause();
+          setRecording(false);
+        } else {
+          source.pause();
+          source.currentTime = activeClip.endTime;
+          setCurrentTime(activeClip.endTime);
+        }
+      }
+    };
     const onMeta = () => {
       const length = Number.isFinite(source.duration) ? source.duration : 0;
       setDuration(length);
-      setEndTime(length);
-      setStartTime(0);
+      setSourceClips((clips) => clips.map((clip) => clip.id === activeClipId
+        ? { ...clip, duration: length, startTime: clip.startTime || 0, endTime: clip.endTime || length }
+        : clip));
+      const activeClip = sourceClips.find((clip) => clip.id === activeClipId);
+      setEndTime(activeClip?.endTime && length ? activeClip.endTime : length);
+      setStartTime(activeClip?.startTime || 0);
       setCurrentTime(source.currentTime || 0);
     };
     const onPlay = () => setPlaying(true);
@@ -144,12 +333,21 @@ function App() {
       source.removeEventListener('pause', onPause);
       source.removeEventListener('error', onError);
     };
-  }, [externalSource]);
+  }, [activeClipId, externalSource, recording, sourceClips]);
 
   const drawCover = (ctx: CanvasRenderingContext2D, video: HTMLVideoElement, x: number, y: number, w: number, h: number, zoom = 1, offsetX = 0, offsetY = 0) => {
     const vw = video.videoWidth;
     const vh = video.videoHeight;
     if (!vw || !vh) return;
+    if (zoom < 1) {
+      const scale = Math.min(w / vw, h / vh) * zoom;
+      const dw = vw * scale;
+      const dh = vh * scale;
+      const dx = (w - dw) / 2 + ((w - dw) / 2) * offsetX;
+      const dy = (h - dh) / 2 + ((h - dh) / 2) * offsetY;
+      ctx.drawImage(video, x + dx, y + dy, dw, dh);
+      return;
+    }
     const scale = Math.max(w / vw, h / vh) * zoom;
     const sw = w / scale;
     const sh = h / scale;
@@ -212,7 +410,7 @@ function App() {
       ctx.roundRect(width * .44, sourceH - dividerSize * 1.5, width * .12, dividerSize * 3, dividerSize * 1.5);
       ctx.fill();
     } else {
-      if (hasSource) drawCover(ctx, source!, 0, 0, width, height);
+      if (hasSource) drawCover(ctx, source!, 0, 0, width, height, sourceZoom, sourceOffsetX, sourceOffsetY);
       else {
         ctx.fillStyle = '#283536'; ctx.fillRect(0, 0, width, height);
         ctx.fillStyle = '#52625f'; ctx.beginPath(); ctx.arc(width / 2, height * .42, width * .19, 0, Math.PI * 2); ctx.fill();
@@ -261,14 +459,20 @@ function App() {
     compositeStreamRef.current?.getTracks().forEach((track) => track.stop());
     capturedSourceStreamRef.current?.getTracks().forEach((track) => track.stop());
     micStreamRef.current?.getTracks().forEach((track) => track.stop());
+    micMeterNodeRef.current?.disconnect();
+    cancelAnimationFrame(meterAnimationRef.current);
     if (activeObjectUrlRef.current) URL.revokeObjectURL(activeObjectUrlRef.current);
     if (downloadUrlRef.current) URL.revokeObjectURL(downloadUrlRef.current);
+    objectUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
     audioContextRef.current?.close().catch(() => undefined);
   }, []);
 
   const setVideoSource = (url: string, name: string, isExternal: boolean) => {
     const video = sourceVideoRef.current;
     if (!video) return;
+    setSourceZoom(1);
+    setSourceOffsetX(0);
+    setSourceOffsetY(0);
     setEmbedUrl('');
     setEmbedOriginalUrl('');
     setSourceError('');
@@ -289,26 +493,53 @@ function App() {
     video.load();
   };
 
+  const loadClip = (clip: SourceClip, autoplay = false) => {
+    setActiveClipId(clip.id);
+    setDuration(clip.duration);
+    setStartTime(clip.startTime);
+    setEndTime(clip.endTime);
+    setVideoSource(clip.url, clip.name, false);
+    if (autoplay) {
+      const video = sourceVideoRef.current;
+      if (video) {
+        video.onloadeddata = () => {
+          video.currentTime = clip.startTime;
+          void video.play().catch(() => undefined);
+        };
+      }
+    }
+  };
+
   const onFile = (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
-    if (activeObjectUrlRef.current) URL.revokeObjectURL(activeObjectUrlRef.current);
-    const url = URL.createObjectURL(file);
-    activeObjectUrlRef.current = url;
-    setVideoSource(url, file.name, false);
+    const files = Array.from(event.target.files ?? []);
+    if (!files.length) return;
+    const clips = files.map((file, index) => {
+      const url = URL.createObjectURL(file);
+      objectUrlsRef.current.push(url);
+      return {
+        id: `clip-${Date.now()}-${index}-${file.name}`,
+        name: file.name,
+        url,
+        duration: 0,
+        startTime: 0,
+        endTime: 0,
+      };
+    });
+    setSourceClips((current) => [...current, ...clips]);
+    if (!activeClipId && clips[0]) loadClip(clips[0]);
     event.target.value = '';
   };
 
   const socialEmbed = (url: URL) => {
     const host = url.hostname.toLowerCase().replace(/^www\./, '');
-    if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'youtu.be') {
+    if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com' || host === 'youtu.be') {
       const id = host === 'youtu.be'
         ? url.pathname.split('/').filter(Boolean)[0]
-        : url.searchParams.get('v') || url.pathname.match(/\/(?:embed|shorts|live)\/([^/?]+)/)?.[1];
+        : url.searchParams.get('v') || url.pathname.match(/\/(?:embed|shorts|live|share)\/([^/?]+)/)?.[1];
       if (id && /^[\w-]{6,}$/.test(id)) {
         return {
           name: 'YouTube preview',
-          url: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(id)}?controls=1&rel=0`,
+          url: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(id)}?autoplay=1&mute=1&controls=1&rel=0&playsinline=1&enablejsapi=0`,
         };
       }
     }
@@ -330,32 +561,166 @@ function App() {
         };
       }
     }
+    if (host === 'x.com' || host === 'twitter.com') {
+      const match = url.pathname.match(/^\/[^/]+\/status\/(\d+)/);
+      if (match) {
+        return {
+          name: 'X preview',
+          url: `https://platform.twitter.com/embed/Tweet.html?id=${encodeURIComponent(match[1])}&theme=dark`,
+        };
+      }
+    }
     return null;
   };
 
-  const addUrlSource = () => {
+  const addUrlSource = async () => {
     const value = sourceUrl.trim();
     if (!value) { setSourceError('Paste a video link to preview it.'); return; }
-    try {
-      const parsed = new URL(value);
-      if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('invalid');
-      const embed = socialEmbed(parsed);
-      if (embed) {
-        clearSource();
-        setEmbedUrl(embed.url);
-        setEmbedZoom(1);
-        setEmbedOffsetY(0);
-        setEmbedOriginalUrl(parsed.href);
-        setSourceName(embed.name);
-        setExternalSource(true);
-        setSourceError('');
+    const values = value.split(',').map((item) => item.trim()).filter(Boolean);
+    if (values.length > 1) {
+      setResolvingSource(true);
+      setSourceError('');
+      const resolvedClips: SourceClip[] = [];
+      const invalidLinks: string[] = [];
+
+      for (const item of values) {
+        let parsed: URL;
+        try {
+          parsed = new URL(item);
+          if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('invalid');
+        } catch {
+          invalidLinks.push(item);
+          continue;
+        }
+
+        const host = parsed.hostname.toLowerCase();
+        const isShareLink =
+          (['instagram.com', 'www.instagram.com', 'm.instagram.com'].includes(host) &&
+            /^\/share\/[A-Za-z0-9_-]{1,128}\/?$/.test(parsed.pathname)) ||
+          ((host === 'vm.tiktok.com' || host === 'vt.tiktok.com')
+            ? /^\/[A-Za-z0-9_-]{1,64}\/?$/.test(parsed.pathname)
+            : ['tiktok.com', 'www.tiktok.com', 'm.tiktok.com'].includes(host) &&
+              /^\/t\/[A-Za-z0-9_-]{1,64}\/?$/.test(parsed.pathname)) ||
+          (['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com'].includes(host) &&
+            /^\/share\/[A-Za-z0-9_-]{6,20}\/?$/.test(parsed.pathname)) ||
+          (['x.com', 'www.x.com', 'mobile.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'].includes(host) &&
+            /^\/[^/]+\/status\/\d+/.test(parsed.pathname));
+
+        if (isShareLink) {
+          try {
+            const resolution = await resolveSocialShare({ url: parsed.href });
+            if (resolution.platform === 'x') {
+              resolvedClips.push({
+                id: `clip-url-${Date.now()}-${resolvedClips.length}`,
+                name: 'X video',
+                url: resolution.embedUrl,
+                duration: 0,
+                startTime: 0,
+                endTime: 0,
+              });
+            } else {
+              invalidLinks.push(item);
+            }
+          } catch {
+            invalidLinks.push(item);
+          }
+        } else if (socialEmbed(parsed)) {
+          invalidLinks.push(item);
+        } else {
+          const name = decodeURIComponent(parsed.pathname.split('/').filter(Boolean).pop() || parsed.hostname);
+          resolvedClips.push({
+            id: `clip-url-${Date.now()}-${resolvedClips.length}`,
+            name,
+            url: parsed.href,
+            duration: 0,
+            startTime: 0,
+            endTime: 0,
+          });
+        }
+      }
+
+      setResolvingSource(false);
+      if (!resolvedClips.length) {
+        setSourceError(invalidLinks.length
+          ? 'The comma-separated links could not be loaded. Use direct MP4/video URLs or X status URLs.'
+          : 'No valid video links found.');
         return;
       }
-      clearSource();
-      setVideoSource(parsed.href, parsed.hostname, true);
+
+      const combined = [...sourceClips, ...resolvedClips];
+      setSourceClips(combined);
+      loadClip(resolvedClips[0]);
+      if (invalidLinks.length) {
+        setSourceError(`${invalidLinks.length} link${invalidLinks.length === 1 ? '' : 's'} could not be added. Added ${resolvedClips.length} valid clip${resolvedClips.length === 1 ? '' : 's'}.`);
+      }
+      return;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(value);
+      if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('invalid');
     } catch {
       setSourceError('Enter a valid YouTube, TikTok, Instagram, or direct video URL.');
+      return;
     }
+
+    const host = parsed.hostname.toLowerCase();
+    const instagramShare = ['instagram.com', 'www.instagram.com', 'm.instagram.com'].includes(host) &&
+      /^\/share\/[A-Za-z0-9_-]{1,128}\/?$/.test(parsed.pathname);
+    const tiktokShare = (host === 'vm.tiktok.com' || host === 'vt.tiktok.com')
+      ? /^\/[A-Za-z0-9_-]{1,64}\/?$/.test(parsed.pathname)
+      : ['tiktok.com', 'www.tiktok.com', 'm.tiktok.com'].includes(host) &&
+        /^\/t\/[A-Za-z0-9_-]{1,64}\/?$/.test(parsed.pathname);
+    const youtubeShare = ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com'].includes(host) &&
+      /^\/share\/[A-Za-z0-9_-]{6,20}\/?$/.test(parsed.pathname);
+    const xStatus = ['x.com', 'www.x.com', 'mobile.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'].includes(host) &&
+      /^\/[^/]+\/status\/\d+/.test(parsed.pathname);
+
+    if (instagramShare || tiktokShare || youtubeShare || xStatus) {
+      setResolvingSource(true);
+      setSourceError('');
+      try {
+        const resolution = await resolveSocialShare({ url: parsed.href });
+        clearSource();
+        if (resolution.platform === 'x') {
+          setSourceName('X video');
+          setVideoSource(resolution.embedUrl, 'X video', true);
+          setEmbedOriginalUrl(resolution.canonicalUrl);
+          return;
+        }
+        setEmbedUrl(resolution.embedUrl);
+        setEmbedZoom(1);
+        setEmbedOffsetY(0);
+        setEmbedOriginalUrl(resolution.canonicalUrl);
+        const platformNames = { instagram: 'Instagram', tiktok: 'TikTok', youtube: 'YouTube' };
+        setSourceName(`${platformNames[resolution.platform]} preview`);
+        setExternalSource(true);
+      } catch (error) {
+        setSourceError(error instanceof Error
+          ? `Social share link could not be resolved: ${error.message}`
+          : 'Social share link could not be resolved. Try a direct post or video link.');
+      } finally {
+        setResolvingSource(false);
+      }
+      return;
+    }
+
+    const embed = socialEmbed(parsed);
+    if (embed) {
+      clearSource();
+      setEmbedUrl(embed.url);
+      setEmbedZoom(1);
+      setEmbedOffsetY(0);
+      setEmbedOriginalUrl(parsed.href);
+      setSourceName(embed.name);
+      setExternalSource(true);
+      setSourceError('');
+      return;
+    }
+
+    clearSource();
+    setVideoSource(parsed.href, parsed.hostname, true);
   };
 
   const clearSource = () => {
@@ -363,12 +728,21 @@ function App() {
     sourceVideoRef.current?.pause();
     if (sourceVideoRef.current) sourceVideoRef.current.removeAttribute('src');
     sourceVideoRef.current?.load();
+    if (preloadVideoRef.current) {
+      preloadVideoRef.current.removeAttribute('src');
+      preloadVideoRef.current.load();
+    }
+    preloadedUrlRef.current = '';
     setEmbedUrl('');
     setEmbedOriginalUrl('');
     setEmbedZoom(1);
     setEmbedOffsetY(0);
     if (activeObjectUrlRef.current) URL.revokeObjectURL(activeObjectUrlRef.current);
     activeObjectUrlRef.current = null;
+    objectUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+    objectUrlsRef.current = [];
+    setSourceClips([]);
+    setActiveClipId('');
     setLoadedSource(false); setSourceCanvasReadable(true); setSourceName(''); setDuration(0); setCurrentTime(0);
     setStartTime(0); setEndTime(0); setExternalSource(false); setSourceError('');
   };
@@ -429,13 +803,37 @@ function App() {
     if (micEnabled) {
       micStreamRef.current?.getTracks().forEach((track) => track.stop());
       micStreamRef.current = null;
+      micMeterNodeRef.current?.disconnect();
+      micMeterNodeRef.current = null;
+      micAnalyserRef.current = null;
+      setMicAudioLevel(0);
       setMicStream(null); setMicEnabled(false); return;
     }
     try {
       if (!navigator.mediaDevices?.getUserMedia) throw new Error('Microphone access is not available in this browser.');
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: micId ? { deviceId: { exact: micId } } : true,
+        video: false,
+      });
       micStreamRef.current = stream;
-      setMicStream(stream); setMicEnabled(true);
+      setMicStream(stream);
+      setMicEnabled(true);
+      const AudioContextType = window.AudioContext;
+      if (AudioContextType) {
+        const context = audioContextRef.current ?? new AudioContextType();
+        audioContextRef.current = context;
+        await context.resume();
+        const meterNode = context.createMediaStreamSource(stream);
+        const analyser = context.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.82;
+        meterNode.connect(analyser);
+        micMeterNodeRef.current = meterNode;
+        micAnalyserRef.current = analyser;
+      }
+      setMicStream(stream);
+      setMicEnabled(true);
+      await getDevices();
     } catch (error) {
       const err = error as DOMException;
       setCameraError(err.name === 'NotAllowedError'
@@ -463,6 +861,33 @@ function App() {
     } else video.pause();
   };
 
+  const moveSourceClip = (index: number, offset: number) => {
+    if (recording) return;
+    setSourceClips((clips) => {
+      const nextIndex = index + offset;
+      if (nextIndex < 0 || nextIndex >= clips.length) return clips;
+      const next = [...clips];
+      [next[index], next[nextIndex]] = [next[nextIndex], next[index]];
+      return next;
+    });
+  };
+
+  const removeSourceClip = (clipId: string) => {
+    if (recording) return;
+    const clip = sourceClips.find((item) => item.id === clipId);
+    if (clip) {
+      URL.revokeObjectURL(clip.url);
+      objectUrlsRef.current = objectUrlsRef.current.filter((url) => url !== clip.url);
+    }
+    const index = sourceClips.findIndex((item) => item.id === clipId);
+    const remaining = sourceClips.filter((item) => item.id !== clipId);
+    setSourceClips(remaining);
+    if (activeClipId === clipId) {
+      if (remaining.length) loadClip(remaining[Math.min(index, remaining.length - 1)]);
+      else clearSource();
+    }
+  };
+
   const timeChanged = (field: 'start' | 'end', value: string) => {
     const parsed = Number(value);
     if (!Number.isFinite(parsed)) return;
@@ -470,13 +895,54 @@ function App() {
     if (field === 'start') {
       const start = Math.min(next, endTime > 0 ? endTime - 0.1 : next);
       setStartTime(start);
+      setSourceClips((clips) => clips.map((clip) => clip.id === activeClipId ? { ...clip, startTime: start } : clip));
     } else {
-      setEndTime(Math.max(startTime + 0.1, next));
+      const end = Math.max(startTime + 0.1, next);
+      setEndTime(end);
+      setSourceClips((clips) => clips.map((clip) => clip.id === activeClipId ? { ...clip, endTime: end } : clip));
     }
   };
 
-  const setStartAtPlayhead = () => setStartTime(Math.min(currentTime, Math.max(0, endTime - 0.1)));
-  const setEndAtPlayhead = () => setEndTime(Math.max(startTime + 0.1, currentTime));
+  const setStartAtPlayhead = () => {
+    const start = Math.min(currentTime, Math.max(0, endTime - 0.1));
+    setStartTime(start);
+    setSourceClips((clips) => clips.map((clip) => clip.id === activeClipId
+      ? { ...clip, startTime: start }
+      : clip));
+  };
+
+  const setEndAtPlayhead = () => {
+    const end = Math.max(startTime + 0.1, currentTime);
+    setEndTime(end);
+    setSourceClips((clips) => clips.map((clip) => clip.id === activeClipId
+      ? { ...clip, endTime: end }
+      : clip));
+  };
+
+  const previewSelection = () => {
+    const video = sourceVideoRef.current;
+    if (!video || !loadedSource || recording) return;
+    video.pause();
+    video.currentTime = startTime;
+    setCurrentTime(startTime);
+    void video.play().catch(() => undefined);
+  };
+
+  const resetSelection = () => {
+    if (recording) return;
+    const video = sourceVideoRef.current;
+    const fullEnd = duration || video?.duration || 0;
+    setStartTime(0);
+    setEndTime(fullEnd);
+    setCurrentTime(0);
+    setSourceClips((clips) => clips.map((clip) => clip.id === activeClipId
+      ? { ...clip, startTime: 0, endTime: fullEnd }
+      : clip));
+    if (video) {
+      video.pause();
+      video.currentTime = 0;
+    }
+  };
 
   const startSourceDrag = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     if (layout !== 'stack' || !loadedSource || (externalSource && !sourceCanvasReadable) || !canvasRef.current) return;
@@ -580,6 +1046,8 @@ function App() {
       }
       recordingMicNode?.disconnect();
       recordingDestination?.stream.getTracks().forEach((track) => track.stop());
+      recordingDestinationRef.current = null;
+      recordingSourceNodeRef.current = null;
       recordingDestination = null;
       recordingSourceNode = null;
       recordingMicNode = null;
@@ -594,16 +1062,20 @@ function App() {
         audioContextRef.current = audioContext;
         const destination = audioContext.createMediaStreamDestination();
         recordingDestination = destination;
-        try {
-          let sourceNode = sourceAudioNodeRef.current;
-          if (!sourceNode) {
-            sourceNode = audioContext.createMediaElementSource(video);
-            sourceAudioNodeRef.current = sourceNode;
-            sourceNode.connect(audioContext.destination);
-          }
-          sourceNode.connect(destination);
-          recordingSourceNode = sourceNode;
-        } catch { /* Audio capture can be unavailable even when the video is playable. */ }
+        recordingDestinationRef.current = destination;
+        if (sourceAudioEnabled) {
+          try {
+            await ensureSourceAudio();
+            let sourceNode = sourceAudioNodeRef.current;
+            if (!sourceNode) {
+              sourceNode = audioContext.createMediaElementSource(video);
+              sourceAudioNodeRef.current = sourceNode;
+            }
+            sourceNode.connect(destination);
+            recordingSourceNode = sourceNode;
+            recordingSourceNodeRef.current = sourceNode as MediaElementAudioSourceNode;
+          } catch { /* Audio capture can be unavailable even when the video is playable. */ }
+        }
         if (micEnabled && micStream?.getAudioTracks().length) {
           recordingMicNode = audioContext.createMediaStreamSource(micStream);
           recordingMicNode.connect(destination);
@@ -612,10 +1084,12 @@ function App() {
         await audioContext.resume();
       } else {
         const videoWithCapture = video as HTMLVideoElement & { captureStream?: () => MediaStream; mozCaptureStream?: () => MediaStream };
-        const sourceStream = videoWithCapture.captureStream?.() ?? videoWithCapture.mozCaptureStream?.();
-        if (sourceStream) {
-          capturedSourceStreamRef.current = sourceStream;
-          sourceStream.getAudioTracks().forEach((track) => mixed.addTrack(track));
+        if (sourceAudioEnabled) {
+          const sourceStream = videoWithCapture.captureStream?.() ?? videoWithCapture.mozCaptureStream?.();
+          if (sourceStream) {
+            capturedSourceStreamRef.current = sourceStream;
+            sourceStream.getAudioTracks().forEach((track) => mixed.addTrack(track));
+          }
         }
         if (micEnabled && micStream) micStream.getAudioTracks().forEach((track) => mixed.addTrack(track));
       }
@@ -647,6 +1121,14 @@ function App() {
       };
       video.currentTime = startTime;
       await video.play();
+      await new Promise<void>((resolve) => {
+        if (typeof video.requestVideoFrameCallback === 'function') {
+          video.requestVideoFrameCallback(() => resolve());
+        } else {
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+        }
+      });
+      paint();
       recorder.start(250);
       setRecording(true);
     } catch (error) {
@@ -686,9 +1168,48 @@ function App() {
     }
   };
 
+  const changeMic = async (event: ChangeEvent<HTMLSelectElement>) => {
+    const nextId = event.target.value;
+    setMicId(nextId);
+    if (!micEnabled) return;
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { deviceId: { exact: nextId } },
+        video: false,
+      });
+      micStreamRef.current?.getTracks().forEach((track) => track.stop());
+      micStreamRef.current = stream;
+      setMicStream(stream);
+      setMicEnabled(true);
+      micMeterNodeRef.current?.disconnect();
+      micAnalyserRef.current = null;
+
+      const AudioContextType = window.AudioContext;
+      if (AudioContextType) {
+        const context = audioContextRef.current ?? new AudioContextType();
+        audioContextRef.current = context;
+        await context.resume();
+        const meterNode = context.createMediaStreamSource(stream);
+        const analyser = context.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.82;
+        meterNode.connect(analyser);
+        micMeterNodeRef.current = meterNode;
+        micAnalyserRef.current = analyser;
+      }
+      setMicStream(stream);
+      setCameraError('');
+      await getDevices();
+    } catch {
+      setCameraError('That microphone could not be selected. The current microphone will stay on.');
+    }
+  };
+
   const timelinePercent = duration ? (currentTime / duration) * 100 : 0;
   const startPercent = duration ? (startTime / duration) * 100 : 0;
   const endPercent = duration ? (endTime / duration) * 100 : 0;
+  const totalMarkedDuration = sourceClips.reduce((total, clip) => total + Math.max(0, (clip.endTime || clip.duration) - (clip.startTime || 0)), 0);
   const externalVideoFallback = externalSource && loadedSource && !sourceCanvasReadable && !embedUrl;
   const showCameraElement = Boolean(embedUrl || externalVideoFallback);
   const recordDisabled = !loadedSource || Boolean(embedUrl) || !cameraReady || recording || !duration;
@@ -698,7 +1219,7 @@ function App() {
       <header className="topbar">
         <div className="brand"><span className="brand-mark"><Clapperboard size={16} strokeWidth={2.5} /></span><span>reaction studio</span></div>
         <div className="top-kicker">A little room for your real-time take</div>
-        <div className="local-pill"><i /> Everything stays on this device</div>
+        <div className="local-pill"><i /> Local clips and recordings stay here</div>
       </header>
 
       <main className="app-wrap">
@@ -723,13 +1244,14 @@ function App() {
                   <video
                     ref={sourceVideoRef}
                     playsInline
-                    preload="metadata"
+                    preload="auto"
                     muted={false}
                     style={externalVideoFallback
                       ? { display: 'block', position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover', zIndex: 1 }
                       : { display: 'none' }}
                     data-testid="video-source"
                   />
+                  <video ref={preloadVideoRef} preload="auto" muted style={{ display: 'none' }} aria-hidden="true" />
                   <canvas
                     ref={canvasRef}
                     width={540}
@@ -770,12 +1292,12 @@ function App() {
                         top: '50%',
                         left: '50%',
                         width: '100%',
-                        height: layout === 'stack' ? `${100 / stackSourceRatio * 100}%` : '100%',
+                        height: layout === 'stack' ? `${100 / stackSourceRatio}%` : '100%',
                         border: 0,
                         background: '#182123',
                         transform: layout === 'stack'
-                          ? `translate(-50%, calc(-50% - ${((embedZoom / stackSourceRatio - 1) * 50 * embedOffsetY).toFixed(2)}%)) scale(${embedZoom})`
-                          : `translate(-50%, -50%) scale(${embedZoom})`,
+                          ? `translate(-50%, calc(-50% - ${((sourceZoom - stackSourceRatio) * 50 * embedOffsetY).toFixed(2)}%)) scale(${sourceZoom})`
+                          : `translate(-50%, -50%) scale(${sourceZoom})`,
                         transformOrigin: 'center center',
                       }}
                       data-testid="iframe-social-preview"
@@ -827,67 +1349,63 @@ function App() {
                 </div>
                 <div className="resolution">{resolution} × {resolution === '2160' ? '3840' : '1920'} px</div>
               </div>
-              {layout === 'stack' && loadedSource && (!externalSource || sourceCanvasReadable) && <div className="framing-tools" data-testid="panel-video-framing">
-                <div className="framing-copy"><strong>Stacked framing</strong><span>Drag either panel to move it; drag the divider to resize.</span></div>
-                <label className="zoom-control split-control" htmlFor="stack-split">
-                  <span>Clip panel</span>
-                  <input id="stack-split" type="range" min="35" max="75" step="1" value={Math.round(stackSourceRatio * 100)} onChange={(event) => setStackSourceRatio(Number(event.target.value) / 100)} data-testid="input-stack-split" />
-                  <output>{Math.round(stackSourceRatio * 100)}%</output>
-                </label>
-                <label className="zoom-control" htmlFor="clip-zoom">
-                  <span>Clip zoom</span>
-                  <input id="clip-zoom" type="range" min="1" max="2.5" step="0.05" value={sourceZoom} onChange={(event) => setSourceZoom(Number(event.target.value))} data-testid="input-clip-zoom" />
-                  <output>{sourceZoom.toFixed(1)}×</output>
-                </label>
-                <label className="zoom-control" htmlFor="camera-zoom">
-                  <span>Camera zoom</span>
-                  <input id="camera-zoom" type="range" min="1" max="2.5" step="0.05" value={cameraZoom} onChange={(event) => setCameraZoom(Number(event.target.value))} data-testid="input-camera-zoom" />
-                  <output>{cameraZoom.toFixed(1)}×</output>
-                </label>
+              <div className="framing-tools" data-testid="panel-framing">
+                <div className="framing-copy">
+                  <strong>{embedUrl ? 'Linked video framing' : 'Source framing'}</strong>
+                  <span>{!loadedSource && !embedUrl ? 'Load a source to enable framing.' : layout === 'stack' ? 'Arrange both panels and resize the split.' : 'Crop and position the source and camera.'}</span>
+                </div>
+                <div className="framing-controls-grid framing-controls-grid-linked">
+                  {layout === 'stack' && <label className="zoom-control split-control" htmlFor="framing-stack-split">
+                    <span>Clip panel</span>
+                    <input id="framing-stack-split" type="range" min="35" max="75" step="1" value={Math.round(stackSourceRatio * 100)} onChange={(event) => setStackSourceRatio(Number(event.target.value) / 100)} disabled={recording || (!loadedSource && !embedUrl)} data-testid="input-framing-stack-split" />
+                    <output>{Math.round(stackSourceRatio * 100)}%</output>
+                  </label>}
+                  <label className="zoom-control" htmlFor="framing-source-zoom">
+                    <span>Video zoom</span>
+                    <input id="framing-source-zoom" type="range" min="0.5" max="2.5" step="0.05" value={sourceZoom} onChange={(event) => { const zoom = Number(event.target.value); setSourceZoom(zoom); setEmbedZoom(zoom); }} disabled={recording || (!loadedSource && !embedUrl)} data-testid="input-framing-source-zoom" />
+                    <output>{sourceZoom.toFixed(1)}×</output>
+                  </label>
+                  {embedUrl
+                    ? <label className="zoom-control" htmlFor="framing-video-position">
+                        <span>Video position</span>
+                        <input id="framing-video-position" type="range" min="-100" max="100" step="1" value={Math.round(embedOffsetY * 100)} onChange={(event) => setEmbedOffsetY(Number(event.target.value) / 100)} disabled={recording || (!loadedSource && !embedUrl)} data-testid="input-framing-video-position" />
+                        <output>{embedOffsetY === 0 ? 'Center' : `${embedOffsetY > 0 ? 'Up' : 'Down'} ${Math.abs(Math.round(embedOffsetY * 100))}%`}</output>
+                      </label>
+                    : <>
+                        <label className="zoom-control" htmlFor="framing-video-horizontal">
+                          <span>Video horizontal</span>
+                          <input id="framing-video-horizontal" type="range" min="-100" max="100" step="1" value={Math.round(sourceOffsetX * 100)} onChange={(event) => setSourceOffsetX(Number(event.target.value) / 100)} disabled={recording || (!loadedSource && !embedUrl)} data-testid="input-framing-video-horizontal" />
+                          <output>{Math.round(sourceOffsetX * 100)}%</output>
+                        </label>
+                        <label className="zoom-control" htmlFor="framing-video-vertical">
+                          <span>Video vertical</span>
+                          <input id="framing-video-vertical" type="range" min="-100" max="100" step="1" value={Math.round(sourceOffsetY * 100)} onChange={(event) => setSourceOffsetY(Number(event.target.value) / 100)} disabled={recording || (!loadedSource && !embedUrl)} data-testid="input-framing-video-vertical" />
+                          <output>{Math.round(sourceOffsetY * 100)}%</output>
+                        </label>
+                      </>}
+                  <label className="zoom-control" htmlFor="framing-camera-horizontal">
+                    <span>Camera horizontal</span>
+                    <input id="framing-camera-horizontal" type="range" min="-100" max="100" step="1" value={Math.round(cameraOffsetX * 100)} onChange={(event) => setCameraOffsetX(Number(event.target.value) / 100)} disabled={recording || (!loadedSource && !embedUrl)} data-testid="input-framing-camera-horizontal" />
+                    <output>{Math.round(cameraOffsetX * 100)}%</output>
+                  </label>
+                  <label className="zoom-control" htmlFor="framing-camera-vertical">
+                    <span>Camera vertical</span>
+                    <input id="framing-camera-vertical" type="range" min="-100" max="100" step="1" value={Math.round(cameraOffsetY * 100)} onChange={(event) => setCameraOffsetY(Number(event.target.value) / 100)} disabled={recording || (!loadedSource && !embedUrl)} data-testid="input-framing-camera-vertical" />
+                    <output>{Math.round(cameraOffsetY * 100)}%</output>
+                  </label>
+                  <label className="zoom-control" htmlFor="framing-camera-zoom">
+                    <span>Camera zoom</span>
+                    <input id="framing-camera-zoom" type="range" min="1" max="2.5" step="0.05" value={cameraZoom} onChange={(event) => setCameraZoom(Number(event.target.value))} disabled={recording || (!loadedSource && !embedUrl)} data-testid="input-framing-camera-zoom" />
+                    <output>{cameraZoom.toFixed(1)}×</output>
+                  </label>
+                </div>
                 <button type="button" className="framing-reset" onClick={() => {
-                  setStackSourceRatio(0.62);
-                  setSourceZoom(1); setSourceOffsetX(0); setSourceOffsetY(0);
+                  setStackSourceRatio(0.5);
+                  setSourceZoom(1); setEmbedZoom(1);
+                  setSourceOffsetX(0); setSourceOffsetY(0); setEmbedOffsetY(0);
                   setCameraZoom(1); setCameraOffsetX(0); setCameraOffsetY(0);
-                }} data-testid="button-reset-framing">Reset</button>
-              </div>}
-              {layout === 'stack' && embedUrl && <div className="framing-tools" data-testid="panel-embed-framing">
-                <div className="framing-copy"><strong>Linked video framing</strong><span>Adjust the player crop; its overlays move with it.</span></div>
-                <label className="zoom-control split-control" htmlFor="embed-stack-split">
-                  <span>Clip panel</span>
-                  <input id="embed-stack-split" type="range" min="35" max="75" step="1" value={Math.round(stackSourceRatio * 100)} onChange={(event) => setStackSourceRatio(Number(event.target.value) / 100)} data-testid="input-embed-stack-split" />
-                  <output>{Math.round(stackSourceRatio * 100)}%</output>
-                </label>
-                <label className="zoom-control" htmlFor="embed-vertical-position">
-                  <span>Video position</span>
-                  <input id="embed-vertical-position" type="range" min="-100" max="100" step="1" value={Math.round(embedOffsetY * 100)} onChange={(event) => setEmbedOffsetY(Number(event.target.value) / 100)} data-testid="input-embed-vertical-position" />
-                  <output>{embedOffsetY === 0 ? 'Center' : `${embedOffsetY > 0 ? 'Up' : 'Down'} ${Math.abs(Math.round(embedOffsetY * 100))}%`}</output>
-                </label>
-                <label className="zoom-control" htmlFor="embed-zoom">
-                  <span>Video zoom</span>
-                  <input id="embed-zoom" type="range" min="1" max="2.5" step="0.05" value={embedZoom} onChange={(event) => setEmbedZoom(Number(event.target.value))} data-testid="input-embed-zoom" />
-                  <output>{embedZoom.toFixed(1)}×</output>
-                </label>
-                <label className="zoom-control" htmlFor="embed-camera-horizontal">
-                  <span>Camera horizontal</span>
-                  <input id="embed-camera-horizontal" type="range" min="-100" max="100" step="1" value={Math.round(cameraOffsetX * 100)} onChange={(event) => setCameraOffsetX(Number(event.target.value) / 100)} data-testid="input-embed-camera-horizontal" />
-                  <output>{Math.round(cameraOffsetX * 100)}%</output>
-                </label>
-                <label className="zoom-control" htmlFor="embed-camera-vertical">
-                  <span>Camera vertical</span>
-                  <input id="embed-camera-vertical" type="range" min="-100" max="100" step="1" value={Math.round(cameraOffsetY * 100)} onChange={(event) => setCameraOffsetY(Number(event.target.value) / 100)} data-testid="input-embed-camera-vertical" />
-                  <output>{Math.round(cameraOffsetY * 100)}%</output>
-                </label>
-                <label className="zoom-control" htmlFor="embed-camera-zoom">
-                  <span>Camera zoom</span>
-                  <input id="embed-camera-zoom" type="range" min="1" max="2.5" step="0.05" value={cameraZoom} onChange={(event) => setCameraZoom(Number(event.target.value))} data-testid="input-embed-camera-zoom" />
-                  <output>{cameraZoom.toFixed(1)}×</output>
-                </label>
-                <button type="button" className="framing-reset" onClick={() => {
-                  setStackSourceRatio(0.62);
-                  setEmbedZoom(1); setEmbedOffsetY(0);
-                  setCameraZoom(1); setCameraOffsetX(0); setCameraOffsetY(0);
-                }} data-testid="button-reset-embed-framing">Reset</button>
-              </div>}
+                }} disabled={recording || (!loadedSource && !embedUrl)} data-testid="button-reset-framing">Reset</button>
+              </div>
             </div>
 
             <div className="panel transport">
@@ -914,7 +1432,7 @@ function App() {
                   <button type="button" className="control-button play-button" aria-label={playing ? 'Pause clip' : 'Play clip'} onClick={() => void togglePlayback()} disabled={!loadedSource} data-testid="button-play-toggle">
                     {playing ? <Pause size={15} fill="currentColor" /> : <Play size={15} fill="currentColor" />}
                   </button>
-                  <span className="range-label">MARKED {fmt(Math.max(0, endTime - startTime))}</span>
+                  <span className="range-label">MARKED {fmt(sourceClips.length > 1 ? totalMarkedDuration : Math.max(0, endTime - startTime))}</span>
                 </div>
                 <div className={`recording-status ${recording ? 'on' : ''}`}><span className="record-dot" />{recording ? 'RECORDING' : loadedSource ? 'READY WHEN YOU ARE' : 'ADD A CLIP TO BEGIN'}</div>
               </div>
@@ -934,21 +1452,40 @@ function App() {
               </div>
 
               {sourceKind === 'file' ? <>
-                <input ref={fileInputRef} type="file" accept="video/*,.mp4,.webm,.mov,.m4v" onChange={onFile} hidden data-testid="input-video-file" />
+                <input ref={fileInputRef} type="file" accept="video/*,.mp4,.webm,.mov,.m4v" multiple onChange={onFile} hidden data-testid="input-video-file" />
                 <button type="button" className="upload-area" onClick={() => fileInputRef.current?.click()} data-testid="button-choose-video">
                   <Plus size={17} />
-                  <strong>{loadedSource ? 'Choose a different clip' : 'Choose a clip from your device'}</strong>
-                  <span>MP4, MOV, WebM · processed locally</span>
+                  <strong>{loadedSource ? 'Add more clips' : 'Choose clips from your device'}</strong>
+                  <span>MP4, MOV, WebM · select multiple · processed locally</span>
                 </button>
               </> : <>
                 <label className="field-label" htmlFor="video-url">Paste a video link</label>
                 <div className="input-row">
-                  <input id="video-url" className="text-input" type="url" placeholder="YouTube, TikTok, Instagram, or MP4 URL" value={sourceUrl} onChange={(event) => setSourceUrl(event.target.value)} data-testid="input-video-url" />
-                  <button type="button" className="control-button" onClick={addUrlSource} aria-label="Load video URL" data-testid="button-load-url"><Play size={13} /></button>
+                  <input id="video-url" className="text-input" type="text" placeholder="MP4 URL, or comma-separated video URLs" value={sourceUrl} onChange={(event) => setSourceUrl(event.target.value)} data-testid="input-video-url" />
+                  <button type="button" className="control-button" onClick={() => void addUrlSource()} disabled={resolvingSource} aria-label={resolvingSource ? 'Resolving video URL' : 'Load video URL'} data-testid="button-load-url"><Play size={13} /></button>
                 </div>
+                {resolvingSource && <span role="status" className="top-kicker">Resolving social share link…</span>}
               </>}
 
               {(loadedSource || embedUrl) && <div className="source-loaded"><Film size={13} /><span title={sourceName}>{sourceName || 'Video source ready'}</span><button type="button" onClick={clearSource} aria-label="Remove video source" data-testid="button-clear-source"><X size={13} /></button></div>}
+              {sourceClips.length > 0 && <div className="source-timeline" data-testid="source-timeline">
+                <div className="source-timeline-head">
+                  <span>Source timeline</span>
+                  <strong>{sourceClips.length} {sourceClips.length === 1 ? 'clip' : 'clips'}</strong>
+                </div>
+                {sourceClips.map((clip, index) => (
+                  <div className={`source-timeline-item ${activeClipId === clip.id ? 'active' : ''}`} key={clip.id} data-testid={`source-clip-${index}`}>
+                    <button type="button" className="source-clip-main" onClick={() => loadClip(clip)} disabled={recording} title={clip.name}>
+                      <span className="source-clip-number">{String(index + 1).padStart(2, '0')}</span>
+                      <span className="source-clip-name">{clip.name}</span>
+                      <span className="source-clip-duration">{fmt(Math.max(0, (clip.endTime || clip.duration) - (clip.startTime || 0)))}</span>
+                    </button>
+                    <button type="button" className="source-clip-action" onClick={() => moveSourceClip(index, -1)} disabled={recording || index === 0} aria-label={`Move ${clip.name} earlier`}>↑</button>
+                    <button type="button" className="source-clip-action" onClick={() => moveSourceClip(index, 1)} disabled={recording || index === sourceClips.length - 1} aria-label={`Move ${clip.name} later`}>↓</button>
+                    <button type="button" className="source-clip-action" onClick={() => removeSourceClip(clip.id)} disabled={recording} aria-label={`Remove ${clip.name}`}>×</button>
+                  </div>
+                ))}
+              </div>}
               {sourceError && <div className="error-box" role="alert">{sourceError}</div>}
 
               <div className="divider" />
@@ -961,8 +1498,28 @@ function App() {
                 {cameraDevices.length ? cameraDevices.map((device, index) => <option key={device.deviceId} value={device.deviceId}>{device.label || `Camera ${index + 1}`}</option>) : <option value="">No camera detected yet</option>}
               </select>
               <div className="setting-line" style={{ marginTop: 13 }}>
+                <div><div className="setting-name">Source video audio</div><span className="setting-sub">Include the original clip sound</span></div>
+                <input className="toggle" type="checkbox" checked={sourceAudioEnabled} onChange={(event) => void toggleSourceAudio(event.target.checked)} aria-label="Enable source video audio" data-testid="toggle-source-audio" />
+              </div>
+              <div className="audio-meter-row" aria-label="Source audio level" data-testid="meter-source">
+                <span>Source</span>
+                <div className="audio-meter"><i style={{ width: `${Math.round(sourceAudioLevel * 100)}%` }} /></div>
+                <strong>{sourceAudioEnabled ? `${Math.round(sourceAudioLevel * 100)}%` : 'OFF'}</strong>
+              </div>
+              <div className="setting-line" style={{ marginTop: 13 }}>
                 <div><div className="setting-name">Microphone audio</div><span className="setting-sub">Mix your voice with the clip</span></div>
                 <input className="toggle" type="checkbox" checked={micEnabled} onChange={() => void toggleMic()} aria-label="Enable microphone audio" data-testid="toggle-microphone" />
+              </div>
+              {micDevices.length > 0 && <>
+                <label className="field-label" htmlFor="microphone-choice" style={{ marginTop: 10 }}>Microphone device</label>
+                <select id="microphone-choice" className="select-input" value={micId} onChange={(event) => void changeMic(event)} disabled={recording} data-testid="select-microphone">
+                  {micDevices.map((device, index) => <option key={device.deviceId} value={device.deviceId}>{device.label || `Microphone ${index + 1}`}</option>)}
+                </select>
+              </>}
+              <div className="audio-meter-row" aria-label="Microphone audio level" data-testid="meter-microphone">
+                <span>Mic</span>
+                <div className="audio-meter"><i style={{ width: `${Math.round(micAudioLevel * 100)}%` }} /></div>
+                <strong>{micEnabled ? `${Math.round(micAudioLevel * 100)}%` : 'OFF'}</strong>
               </div>
               {cameraError && <div className="error-box" role="alert">{cameraError}</div>}
 
@@ -978,7 +1535,11 @@ function App() {
                   <div className="time-row"><input id="end-time" className="time-input" type="number" min="0" max={duration || undefined} step="0.1" value={toTimeInput(endTime)} onChange={(event) => timeChanged('end', event.target.value)} disabled={recording} data-testid="input-end-time" /><button type="button" className="set-button" onClick={setEndAtPlayhead} disabled={!loadedSource || recording} data-testid="button-set-end">Set here</button></div>
                 </div>
               </div>
-              <div className="helper-note"><CircleHelp size={12} />Start sets where the clip begins. The end marker does not stop playback or recording. Press Stop recording when you’re done.</div>
+              <div className="time-actions" style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                <button type="button" className="set-button" onClick={previewSelection} disabled={!loadedSource || recording} data-testid="button-preview-selection">Preview selection</button>
+                <button type="button" className="set-button" onClick={resetSelection} disabled={!loadedSource || recording} data-testid="button-reset-selection">Reset trim</button>
+              </div>
+              <div className="helper-note"><CircleHelp size={12} />Move the playhead, choose START and END, then preview this clip’s exact range. The selected range applies to playback and recording.</div>
 
               <div className="divider" />
               <div className="setting-line">
